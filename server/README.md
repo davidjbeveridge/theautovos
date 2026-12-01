@@ -64,3 +64,22 @@ References: [Cloudflare sending binding](https://developers.cloudflare.com/email
 ## Local verification
 
 Run `node --test tests/*.test.mjs`. After building and serving the local demo, run `PLAYWRIGHT_MODULE=<installed-playwright-module> node scripts/inquiry-browser-proof.mjs`. This uses Chrome with explicit Turnstile and email response fixtures and records that limitation with its screenshots. It verifies the live UI without sending real email. The ordinary `site-browser-proof.mjs` still checks the simulated local site.
+
+## Analytics, Customer Intelligence & Live Activation (Separate Release Action)
+
+The Worker, D1 schema (`migrations/0001_analytics_intelligence.sql`), restricted quote drafts, Turnstile integrity checks, transactional outbox, 30-day attribution engine, batch rollups, optional R2 cold-storage offload, Cloudflare Access–protected Owner Dashboard (`/admin/`), guarded Delivr engine (strictly `off` at launch, `$0` spend), and 3-mode Shopmonkey reconciliation (`off` / `manual` / `connected`) are implemented and verified against real SQLite fixtures (`tests/analytics-acceptance.test.mjs`).
+
+**Live activation is a separate release action.** Until provisioned in the `admin@makelark.com` Cloudflare account (`488e0d64df5803c663dd8c6e5c0c2049`), the following external accounts remain **unconnected / unverified**:
+
+| Integration / Resource | Status | Live Activation Steps |
+| --- | --- | --- |
+| Cloudflare D1 (`DB`) | Provisioned & migrated (`d28f096b-55c9-4ed7-b8be-382af83a50d2`, region WNAM) | Bound in `wrangler.jsonc`; `0001_analytics_intelligence.sql` applied remotely. |
+| Config Encryption Key (`CONFIG_ENCRYPTION_KEY`) | Provisioned (`auto-vos-site` Worker secret) | 32-byte AES-256-GCM key uploaded via `wrangler secret put`. |
+| Invisible Turnstile (`analytics_session`) | Provisioned (`0x4AAAAAAGb0Yvg9QhTxVEGZ`) | Widget `Auto Vos analytics sessions` (mode `invisible`, `theautovos.com` / `www.theautovos.com`) bound in `wrangler.jsonc`; `ANALYTICS_TURNSTILE_SECRET` uploaded to Worker secrets. |
+| Cloudflare Access (`/admin*`, `/api/admin*`) | Pending / unverified | Create Access app in Cloudflare Zero Trust Dashboard for `theautovos.com/admin*` and `theautovos.com/api/admin*` allowing Email OTP login for Caleb (`theautovos@gmail.com`) and David (`admin@makelark.com`); set `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` on the Worker. |
+| Cloudflare R2 (`COLD_ARCHIVE`) | Optional / unverified | Enable R2 in Cloudflare Dashboard, create `auto-vos-analytics-archive`, and bind `COLD_ARCHIVE` in `wrangler.jsonc` to archive >90-day de-identified events before D1 batch pruning. |
+| GA4 Measurement Protocol | Unconnected / unverified | Enable in `/admin/` Integrations console with `G-EPXNMKTC39` + Measurement Protocol API Secret. |
+| Meta Ads & CAPI | Unconnected / unverified | Connect Pixel ID, Ad Account ID, and System User token in `/admin/` Integrations console. |
+| Google Ads | Unconnected / unverified | Connect Customer ID, conversion action IDs, Developer Token, and OAuth token in `/admin/` Integrations console. |
+| Delivr | Launch OFF (`$0` spend) / unverified | Connect MakeLark or Caleb project in `/admin/` for `capture_only` on future eligible verified visits; purchasing requires separate activation, budget cap, and payer selection. |
+| Shopmonkey | Launch OFF / unverified | Select `manual` for manual order linking/payments or `connected` with API token + webhook signing secret pointing to `https://theautovos.com/api/webhooks/shopmonkey`. |

@@ -7,6 +7,7 @@ export function deploymentConfig(config,root){
  delete result.build;
  result.main=path.resolve(root,config.main);
  result.assets.directory=path.resolve(root,config.assets.directory);
+ if(Array.isArray(result.d1_databases))result.d1_databases=result.d1_databases.map(db=>db.migrations_dir?{...db,migrations_dir:path.resolve(root,db.migrations_dir)}:db);
  return result;
 }
 

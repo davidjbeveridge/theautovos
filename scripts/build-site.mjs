@@ -18,8 +18,8 @@ if(!(hostedDemo?/^https:\/\/7c4e9a\.demos\.beveridge\.io$/:/^https:\/\/([a-z0-9-
 const registry=JSON.parse(fs.readFileSync('design/presentation.yaml','utf8'));
 const tokens=':root{'+registry.variables.map(v=>v.projections?.css?`${v.projections.css.customProperty}:${v.values.base};`:'').join('')+'}\n';
 const styles=['src/system.css','src/site/site.css','src/editorial.css','src/inline-links.css','src/motion.css','src/reviews.css','src/photo-viewer.css'].map(file=>fs.readFileSync(file,'utf8')).join('\n');
-const client=['src/site/client.js','src/motion.js','src/photo-viewer.js','src/browse-interactions.js','src/site/shop-return.js'].map(file=>fs.readFileSync(file,'utf8')).join('\n');
-const config={demo,hostedDemo,styleVersion:createHash('sha256').update(tokens+styles).digest('hex').slice(0,12),clientVersion:createHash('sha256').update(client).digest('hex').slice(0,12),inquiryMode:liveInquiries||!demo?'live':'simulated',mailProvider:process.env.MAIL_PROVIDER||(liveInquiries?'cloudflare':'resend'),origin,shop:process.env.SHOP_URL||'https://shop.theautovos.com/',turnstileSiteKey:process.env.TURNSTILE_SITE_KEY||'',analyticsId:demo?'':process.env.ANALYTICS_ID||''};
+const client=['src/site/client.js','src/site/telemetry.js','src/site/drafts-client.js','src/motion.js','src/photo-viewer.js','src/browse-interactions.js','src/site/shop-return.js'].map(file=>fs.readFileSync(file,'utf8')).join('\n');
+const config={demo,hostedDemo,styleVersion:createHash('sha256').update(tokens+styles).digest('hex').slice(0,12),clientVersion:createHash('sha256').update(client).digest('hex').slice(0,12),inquiryMode:liveInquiries||!demo?'live':'simulated',mailProvider:process.env.MAIL_PROVIDER||(liveInquiries?'cloudflare':'resend'),origin,shop:process.env.SHOP_URL||'https://shop.theautovos.com/',turnstileSiteKey:process.env.TURNSTILE_SITE_KEY||'',analyticsTurnstileSiteKey:demo?'':process.env.ANALYTICS_TURNSTILE_SITE_KEY||'',pageVariant:process.env.PAGE_VARIANT||'default',analyticsId:demo?'':process.env.ANALYTICS_ID||''};
 if(!['cloudflare','resend'].includes(config.mailProvider))throw Error('Unsupported inquiry mail provider');
 if(liveInquiries&&!/^0x[A-Za-z0-9_-]+$/.test(config.turnstileSiteKey))throw Error('Live inquiries require a real Turnstile site key');
 if(!/^https:\/\/(shop|merch|www)\.theautovos\.com\//.test(config.shop))throw Error('Unapproved shop URL');
@@ -36,7 +36,7 @@ const html=[...pages,notFound()].map(p=>render(p,config)).join('');const assets=
 // Sharing-only images are public dependencies even when absent from body src/srcset.
 for(const p of [...pages,notFound()])assets.add(primaryImage(p).src);
 for(const asset of assets){const source=asset.slice(1);if(!fs.existsSync(source))throw Error('Missing '+source);write(source,fs.readFileSync(source));}
-write('robots.txt',demo?'User-agent: *\nDisallow: /\n':`User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: ${origin}/sitemap.xml\n`);
+write('robots.txt',demo?'User-agent: *\nDisallow: /\n':`User-agent: *\nAllow: /\nDisallow: /api/\nDisallow: /admin/\nSitemap: ${origin}/sitemap.xml\n`);
 const previous=!demo&&process.env.PREVIOUS_PUBLICATION_FILE?JSON.parse(fs.readFileSync(process.env.PREVIOUS_PUBLICATION_FILE,'utf8')):null;
 const publication=createPublication(pages,config,render,previous,!demo?process.env.PUBLICATION_TIME:null);
 write('sitemap.xml',sitemap(publication));

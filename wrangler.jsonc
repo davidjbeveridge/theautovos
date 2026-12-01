@@ -12,15 +12,35 @@
   ],
   "build": { "command": "node scripts/build-production.mjs" },
   "assets": { "directory": "./dist-production", "binding": "ASSETS", "run_worker_first": true, "not_found_handling": "404-page" },
-  "ratelimits": [{ "name": "INQUIRY_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } }],
+  "ratelimits": [
+    { "name": "INQUIRY_RATE_LIMITER", "namespace_id": "1001", "simple": { "limit": 5, "period": 60 } },
+    { "name": "ANALYTICS_RATE_LIMITER", "namespace_id": "1002", "simple": { "limit": 120, "period": 60 } }
+  ],
   "send_email": [{ "name": "INQUIRY_EMAIL", "allowed_destination_addresses": ["theautovos@gmail.com"] }],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "auto-vos-analytics",
+      "database_id": "d28f096b-55c9-4ed7-b8be-382af83a50d2",
+      "migrations_dir": "migrations"
+    }
+  ],
+  // Optional R2 cold-archive binding (enable R2 in Cloudflare Dashboard, then uncomment):
+  // "r2_buckets": [{ "binding": "COLD_ARCHIVE", "bucket_name": "auto-vos-analytics-archive" }],
+  "triggers": {
+    "crons": ["*/5 * * * *", "15 7 * * *"]
+  },
   "vars": {
     "SITE_ORIGIN": "https://theautovos.com",
     "SHOP_URL": "https://shop.theautovos.com/",
     "MAIL_PROVIDER": "cloudflare",
     "MAIL_FROM": "Auto Vos <inquiries@theautovos.com>",
     "ANALYTICS_ID": "G-EPXNMKTC39",
-    "TURNSTILE_SITE_KEY": "0x4AAAAAAFfs9M_kszjJv4lZ"
+    "TURNSTILE_SITE_KEY": "0x4AAAAAAFfs9M_kszjJv4lZ",
+    "ANALYTICS_TURNSTILE_SITE_KEY": "0x4AAAAAAGb0Yvg9QhTxVEGZ",
+    "PAGE_VARIANT": "default",
+    "OWNER_EMAILS": "theautovos@gmail.com",
+    "ADMIN_EMAILS": "admin@makelark.com"
   },
   "observability": { "enabled": false }
 }
