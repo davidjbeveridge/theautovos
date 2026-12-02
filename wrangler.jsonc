@@ -25,8 +25,12 @@
       "migrations_dir": "migrations"
     }
   ],
-  // Optional R2 cold-archive binding (enable R2 in Cloudflare Dashboard, then uncomment):
-  // "r2_buckets": [{ "binding": "COLD_ARCHIVE", "bucket_name": "auto-vos-analytics-archive" }],
+  "r2_buckets": [
+    {
+      "binding": "COLD_ARCHIVE",
+      "bucket_name": "auto-vos-analytics-archive"
+    }
+  ],
   "triggers": {
     "crons": ["*/5 * * * *", "15 7 * * *"]
   },
