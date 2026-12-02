@@ -3,6 +3,14 @@
 
 import { syncAllAdCampaigns } from './ad-sync.mjs';
 import {
+  backfillManagedCampaign,
+  createManagedCampaign,
+  getManagedCampaignDetail,
+  listManagedCampaigns,
+  updateManagedCampaign
+} from './campaigns.mjs';
+import { publishCampaignToPlatform, updateRemoteChannelStatus } from './campaign-publish.mjs';
+import {
   addDaysIso,
   cleanId,
   getIntegrationConfig,
@@ -600,6 +608,103 @@ async function handleIntegrationUpdate(db, env, provider, actorEmail, body, now)
   };
 }
 
+async function handleTimeseries(db, days, now) {
+  await flushSmallDirtyQueue(db, now);
+  const sinceDate = statDate(addDaysIso(now, -(days - 1)));
+  const siteDaily =
+    (
+      await db
+        .prepare(
+          `SELECT stat_date,
+                  SUM(CASE WHEN traffic_class IN ('verified','unverified') THEN unique_sessions ELSE 0 END) AS visits,
+                  SUM(CASE WHEN traffic_class = 'verified' THEN unique_sessions ELSE 0 END) AS verified_visits,
+                  SUM(visible_page_views) AS page_views,
+                  SUM(drafts_created) AS drafts,
+                  SUM(inquiries_accepted) AS inquiries,
+                  SUM(orders_linked) AS orders_linked,
+                  SUM(paid_jobs) AS paid_jobs,
+                  SUM(net_revenue_cents) AS net_revenue_cents
+           FROM rollup_daily_site
+           WHERE stat_date >= ?
+           GROUP BY stat_date
+           ORDER BY stat_date ASC`
+        )
+        .bind(sinceDate)
+        .all()
+    )?.results || [];
+
+  const spendDaily =
+    (
+      await db
+        .prepare(
+          `SELECT stat_date, SUM(spend_cents) AS spend_cents, SUM(clicks) AS clicks, SUM(impressions) AS impressions
+           FROM ad_campaign_daily
+           WHERE stat_date >= ?
+           GROUP BY stat_date
+           ORDER BY stat_date ASC`
+        )
+        .bind(sinceDate)
+        .all()
+    )?.results || [];
+
+  const topicRows =
+    (
+      await db
+        .prepare(
+          `SELECT service_topic,
+                  SUM(visible_page_views) AS page_views,
+                  SUM(active_time_ms) AS active_time_ms,
+                  SUM(cta_clicks) AS cta_clicks,
+                  SUM(drafts_created) AS drafts,
+                  SUM(inquiries_accepted) AS inquiries,
+                  SUM(paid_jobs) AS paid_jobs,
+                  SUM(net_revenue_cents) AS net_revenue_cents
+           FROM rollup_daily_site
+           WHERE stat_date >= ? AND traffic_class NOT IN ('known_bot','suspected_automation')
+           GROUP BY service_topic
+           ORDER BY inquiries DESC, active_time_ms DESC`
+        )
+        .bind(sinceDate)
+        .all()
+    )?.results || [];
+
+  const siteMap = new Map(siteDaily.map((r) => [r.stat_date, r]));
+  const spendMap = new Map(spendDaily.map((r) => [r.stat_date, r]));
+  const series = [];
+  for (let i = days - 1; i >= 0; i--) {
+    const d = statDate(addDaysIso(now, -i));
+    const s = siteMap.get(d);
+    const sp = spendMap.get(d);
+    series.push({
+      stat_date: d,
+      visits: Number(s?.visits || 0),
+      verified_visits: Number(s?.verified_visits || 0),
+      page_views: Number(s?.page_views || 0),
+      drafts: Number(s?.drafts || 0),
+      inquiries: Number(s?.inquiries || 0),
+      paid_jobs: Number(s?.paid_jobs || 0),
+      net_revenue_cents: Number(s?.net_revenue_cents || 0),
+      spend_cents: Number(sp?.spend_cents || 0),
+      clicks: Number(sp?.clicks || 0)
+    });
+  }
+
+  return {
+    window_days: days,
+    series,
+    service_topics: topicRows.map((r) => ({
+      service_topic: r.service_topic,
+      page_views: Number(r.page_views || 0),
+      active_time_ms: Number(r.active_time_ms || 0),
+      cta_clicks: Number(r.cta_clicks || 0),
+      drafts: Number(r.drafts || 0),
+      inquiries: Number(r.inquiries || 0),
+      paid_jobs: Number(r.paid_jobs || 0),
+      net_revenue_cents: Number(r.net_revenue_cents || 0)
+    }))
+  };
+}
+
 export async function handleAdminApi(request, env, operator, { fetcher = fetch, now = nowIso() } = {}) {
   const url = new URL(request.url);
   const db = env?.DB;
@@ -619,6 +724,24 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   if (request.method === 'GET' && path === '/api/admin/campaigns') {
     const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
     return addSecurityHeaders(jsonResponse(200, await handleCampaigns(db, days, now)));
+  }
+
+  if (request.method === 'GET' && path === '/api/admin/timeseries') {
+    const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
+    return addSecurityHeaders(jsonResponse(200, await handleTimeseries(db, days, now)));
+  }
+
+  if (request.method === 'GET' && path === '/api/admin/managed-campaigns') {
+    const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
+    return addSecurityHeaders(jsonResponse(200, { window_days: days, campaigns: await listManagedCampaigns(db, env, { days, now }) }));
+  }
+
+  const mcDetailMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})$/);
+  if (request.method === 'GET' && mcDetailMatch) {
+    const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
+    const detail = await getManagedCampaignDetail(db, env, mcDetailMatch[1], { days, now });
+    if (!detail) return addSecurityHeaders(jsonResponse(404, { error: 'Campaign not found.' }));
+    return addSecurityHeaders(jsonResponse(200, { campaign: detail }));
   }
 
   if (request.method === 'GET' && path === '/api/admin/journeys') {
@@ -664,17 +787,63 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // Mutating admin endpoints require JSON body.
-  if (request.method !== 'POST' && request.method !== 'PUT') {
+  if (request.method !== 'POST' && request.method !== 'PUT' && request.method !== 'PATCH') {
     return addSecurityHeaders(jsonResponse(405, { error: 'Method not allowed' }));
   }
 
   let body = {};
   if (request.headers.get('content-type')?.includes('application/json')) {
     try {
-      body = await readBoundedJson(request, 32768);
+      body = await readBoundedJson(request, 65536);
     } catch (err) {
       return addSecurityHeaders(jsonResponse(err.code === 'large' ? 413 : 400, { error: 'Invalid JSON payload' }));
     }
+  }
+
+  // Managed Campaigns: create, update, retroactive backfill, Tier 3 publish (Meta/Google Ads), remote pause/resume.
+  if (request.method === 'POST' && path === '/api/admin/managed-campaigns') {
+    const res = await createManagedCampaign(db, env, operator.email, body, now);
+    return addSecurityHeaders(jsonResponse(res.status, res));
+  }
+  if ((request.method === 'PATCH' || request.method === 'PUT' || request.method === 'POST') && mcDetailMatch) {
+    const res = await updateManagedCampaign(db, env, operator.email, mcDetailMatch[1], body, now);
+    return addSecurityHeaders(jsonResponse(res.status, res));
+  }
+  const mcBackfillMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})\/backfill$/);
+  if (request.method === 'POST' && mcBackfillMatch) {
+    const res = await backfillManagedCampaign(db, env, operator.email, mcBackfillMatch[1], {
+      preview: body.preview !== false,
+      startDate: body.start_date || null,
+      endDate: body.end_date || null,
+      now
+    });
+    return addSecurityHeaders(jsonResponse(res.status, res));
+  }
+  const mcPublishMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})\/publish$/);
+  if (request.method === 'POST' && mcPublishMatch) {
+    const res = await publishCampaignToPlatform(db, env, {
+      campaignId: mcPublishMatch[1],
+      platform: body.platform,
+      input: body,
+      actorEmail: operator.email,
+      transactionId: body.transaction_id || '',
+      dryRun: body.dry_run === true,
+      fetcher,
+      now
+    });
+    return addSecurityHeaders(jsonResponse(res.status, res));
+  }
+  const mcChanStatusMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})\/channels\/([a-zA-Z0-9_-]{8,128})\/status$/);
+  if (request.method === 'POST' && mcChanStatusMatch) {
+    const res = await updateRemoteChannelStatus(db, env, {
+      campaignId: mcChanStatusMatch[1],
+      channelId: mcChanStatusMatch[2],
+      action: body.action,
+      actorEmail: operator.email,
+      fetcher,
+      now
+    });
+    return addSecurityHeaders(jsonResponse(res.status, res));
   }
 
   // POST /api/admin/integrations/:provider

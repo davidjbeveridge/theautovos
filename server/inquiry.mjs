@@ -226,8 +226,8 @@ export async function handleInquiry(
             id, transaction_id, draft_id, session_id, visitor_id,
             service, vehicle, timing, message, name, reply, email, phone,
             reply_consent, followup_permission, followup_permission_at,
-            attributed_touch_id, attribution_json, traffic_class, stat_date, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?)`
+            attributed_touch_id, managed_campaign_id, attribution_json, traffic_class, stat_date, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .bind(
           id,
@@ -246,6 +246,7 @@ export async function handleInquiry(
           lead.followup_permission ? 1 : 0,
           followupAt,
           attribution.attributed_touch_id || null,
+          attribution.managed_campaign_id || null,
           JSON.stringify(attribution),
           trafficClass,
           dateStr,

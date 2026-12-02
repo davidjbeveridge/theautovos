@@ -224,7 +224,7 @@ test('Acceptance 1 & 2: Tint-to-PPF journey, draft terminal guard, duplicate sub
     opts
   );
   assert.equal(calebDashboard.status, 200);
-  assert.match(await calebDashboard.text(), /Customer Intelligence/);
+  assert.match(await calebDashboard.text(), /Workshop Telemetry &amp; Campaigns/);
 
   // Before connecting ad platforms, overview explicitly marks spend/CAC/ROAS/paid jobs as unavailable.
   const beforeOverview = await (

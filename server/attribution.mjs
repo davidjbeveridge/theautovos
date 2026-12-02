@@ -2,6 +2,7 @@
 // Preserves acquisition campaign credit across multi-page, multi-service journeys (e.g., Tint ad -> PPF quote).
 
 import { addDaysIso, cleanHost, cleanId, cleanSlug, isOwnedHost, normalizeCanonicalPath, statDate } from './db.mjs';
+import { matchTouchToManagedCampaign } from './campaigns.mjs';
 
 export function detectPlatform({ utm_source = '', gclid = '', gbraid = '', wbraid = '', fbclid = '', fbc = '', referrer_host = '' }) {
   const src = String(utm_source || '').toLowerCase();
@@ -84,6 +85,14 @@ export function buildTouchFromInput({
 }
 
 export async function recordTouch(db, touch) {
+  let managedCampaignId = touch.managed_campaign_id || null;
+  if (!managedCampaignId) {
+    try {
+      managedCampaignId = await matchTouchToManagedCampaign(db, touch);
+    } catch {
+      managedCampaignId = null;
+    }
+  }
   await db
     .prepare(
       `INSERT INTO attribution_touches (
@@ -91,8 +100,8 @@ export async function recordTouch(db, touch) {
         utm_source, utm_medium, utm_campaign, utm_content, utm_term,
         gclid, gbraid, wbraid, fbclid, fbc, fbp,
         ad_id, adset_id, campaign_id, platform, page_variant,
-        is_direct, traffic_class, eligible
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        is_direct, traffic_class, eligible, managed_campaign_id
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .bind(
       touch.touch_id,
@@ -120,10 +129,11 @@ export async function recordTouch(db, touch) {
       touch.page_variant,
       touch.is_direct,
       touch.traffic_class,
-      touch.eligible
+      touch.eligible,
+      managedCampaignId
     )
     .run();
-  return touch;
+  return { ...touch, managed_campaign_id: managedCampaignId };
 }
 
 export async function resolveAttribution(db, { visitorId, sessionId, inquiryTime, fallbackContext = {} }) {
@@ -157,6 +167,7 @@ export async function resolveAttribution(db, { visitorId, sessionId, inquiryTime
   if (touch) {
     return {
       attributed_touch_id: touch.touch_id,
+      managed_campaign_id: touch.managed_campaign_id || null,
       model: 'last_eligible_non_direct_30d',
       is_direct: false,
       platform: touch.platform || detectPlatform(touch),
@@ -190,8 +201,27 @@ export async function resolveAttribution(db, { visitorId, sessionId, inquiryTime
   const landing_path = normalizeCanonicalPath(ctx.landing || '/');
   const hasNonDirect = Boolean(utm_source || utm_medium || utm_campaign || (referrer_host && !isOwnedHost(referrer_host)));
 
+  let fallbackManagedCampaignId = null;
+  if (hasNonDirect) {
+    try {
+      fallbackManagedCampaignId = await matchTouchToManagedCampaign(db, {
+        stat_date: statDate(inquiryTime),
+        occurred_at: inquiryTime,
+        utm_source,
+        utm_medium,
+        utm_campaign,
+        campaign_id: utm_campaign,
+        landing_path,
+        referrer_host: referrer_host && !isOwnedHost(referrer_host) ? referrer_host : ''
+      });
+    } catch {
+      fallbackManagedCampaignId = null;
+    }
+  }
+
   return {
     attributed_touch_id: null,
+    managed_campaign_id: fallbackManagedCampaignId,
     model: 'last_eligible_non_direct_30d',
     is_direct: !hasNonDirect,
     platform: hasNonDirect ? detectPlatform({ utm_source, referrer_host }) : 'direct',

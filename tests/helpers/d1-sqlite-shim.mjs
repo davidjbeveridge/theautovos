@@ -2,6 +2,8 @@
 // Executes the real SQL schema, real SQLite constraints, and atomic DB.batch([...]) transactions.
 
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
 class D1PreparedStatementShim {
@@ -58,11 +60,22 @@ class D1PreparedStatementShim {
   }
 }
 
-export function createTestD1(migrationPath = new URL('../../migrations/0001_analytics_intelligence.sql', import.meta.url)) {
+export function createTestD1(migrationTarget = new URL('../../migrations/', import.meta.url)) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec('PRAGMA foreign_keys = ON;');
-  const schema = fs.readFileSync(migrationPath, 'utf8');
-  sqlite.exec(schema);
+  const resolved = migrationTarget instanceof URL ? fileURLToPath(migrationTarget) : String(migrationTarget);
+  const stat = fs.statSync(resolved);
+  if (stat.isDirectory()) {
+    const files = fs
+      .readdirSync(resolved)
+      .filter((f) => f.endsWith('.sql'))
+      .sort();
+    for (const file of files) {
+      sqlite.exec(fs.readFileSync(path.join(resolved, file), 'utf8'));
+    }
+  } else {
+    sqlite.exec(fs.readFileSync(resolved, 'utf8'));
+  }
 
   return {
     sqlite,

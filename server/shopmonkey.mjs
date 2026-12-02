@@ -108,6 +108,7 @@ export async function createOrLinkOrder(
 
   // Preserve original campaign credit immutably from the linked inquiry!
   const attributedTouchId = existing?.attributed_touch_id || inquiry?.attributed_touch_id || null;
+  const managedCampaignId = existing?.managed_campaign_id || inquiry?.managed_campaign_id || null;
   const attributionJson =
     existing?.attribution_json && existing.attribution_json !== '{}'
       ? existing.attribution_json
@@ -123,6 +124,7 @@ export async function createOrLinkOrder(
            SET inquiry_id = COALESCE(inquiry_id, ?),
                recovery_attempt_id = COALESCE(recovery_attempt_id, ?),
                attributed_touch_id = COALESCE(attributed_touch_id, ?),
+               managed_campaign_id = COALESCE(managed_campaign_id, ?),
                attribution_json = CASE WHEN attribution_json = '{}' THEN ? ELSE attribution_json END,
                customer_name = COALESCE(NULLIF(customer_name, ''), ?),
                vehicle = COALESCE(NULLIF(vehicle, ''), ?),
@@ -133,6 +135,7 @@ export async function createOrLinkOrder(
           inquiry?.id || null,
           recoveryAttemptId || null,
           attributedTouchId,
+          managedCampaignId,
           attributionJson,
           customerName || inquiry?.name || '',
           vehicle || inquiry?.vehicle || '',
@@ -152,9 +155,9 @@ export async function createOrLinkOrder(
       .prepare(
         `INSERT INTO orders (
           id, external_source, external_order_id, inquiry_id, recovery_attempt_id,
-          attributed_touch_id, attribution_json, status, customer_name, vehicle, service,
+          attributed_touch_id, managed_campaign_id, attribution_json, status, customer_name, vehicle, service,
           stat_date, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)`
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         orderId,
@@ -163,6 +166,7 @@ export async function createOrLinkOrder(
         inquiry?.id || null,
         recoveryAttemptId || null,
         attributedTouchId,
+        managedCampaignId,
         attributionJson,
         customerName || inquiry?.name || '',
         vehicle || inquiry?.vehicle || '',
