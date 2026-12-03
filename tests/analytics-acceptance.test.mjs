@@ -4,10 +4,11 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import worker from '../server/worker.mjs';
 import { drainOutboundJobs } from '../server/outbound.mjs';
 import { encryptSecrets } from '../server/secrets.mjs';
-import { signShopmonkeyPayload } from '../server/shopmonkey.mjs';
+import { signShopmonkeyPayload, syncShopmonkeyBackfill } from '../server/shopmonkey.mjs';
 import { createTestD1, createTestR2 } from './helpers/d1-sqlite-shim.mjs';
 
 const ORIGIN = 'https://theautovos.com';
@@ -199,6 +200,86 @@ function createFixtureHarness({ turnstileAnalyticsPass = true, delivrFailFirst =
 
   return { db, r2, env, calls, fetcher };
 }
+
+test('Shopmonkey v3 signed deliveries and API backfill reconcile charges and refunds once', async () => {
+  const { db, env } = createFixtureHarness();
+  const now = '2026-12-03T17:00:00.000Z';
+  const updatedDate = '2026-12-02T16:00:00.000Z';
+  const token = 'synthetic-shopmonkey-key';
+  const signingKey = Buffer.from('fixture Webhook Standard key');
+  const secret = await encryptSecrets(env, 'shopmonkey', {
+    api_token: token,
+    webhook_secret: 'whsec_' + signingKey.toString('base64')
+  });
+  await db.prepare(
+    `UPDATE integration_config SET enabled=1, mode='connected', config_json=?,
+      secrets_ciphertext=?, secrets_iv=? WHERE provider='shopmonkey'`
+  ).bind(JSON.stringify({ company_id: 'auto-vos-test' }), secret.ciphertext, secret.iv).run();
+
+  const order = {
+    id: 'sm-order-1', companyId: 'auto-vos-test', generatedCustomerName: 'Synthetic customer',
+    generatedVehicleName: 'Synthetic vehicle', orderCreatedDate: updatedDate, updatedDate
+  };
+  const charge = {
+    id: 'sm-payment-1', companyId: order.companyId, orderId: order.id, transactionType: 'Charge',
+    status: 'Succeeded', amountCents: 8500, recordedDate: updatedDate, createdDate: updatedDate, updatedDate
+  };
+  const refund = { ...charge, id: 'sm-refund-1', transactionType: 'Refund', amountCents: -2500 };
+  const timestamp = Math.floor(Date.parse(now) / 1000);
+  async function deliver(id, table, data, { age = 0, tamper = false, operation = 'UPDATE' } = {}) {
+    const body = JSON.stringify({ apiVersion: '3', operation, table, data });
+    const time = String(timestamp - age);
+    const signature = createHmac('sha256', signingKey).update(`${id}.${time}.${body}`).digest('base64');
+    return worker.fetch(new Request(ORIGIN + '/api/webhooks/shopmonkey', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json', 'webhook-id': id, 'webhook-version': '3', 'webhook-timestamp': time,
+        'webhook-signature': 'v1,' + Buffer.alloc(32).toString('base64') + ' v1,' + signature
+      },
+      body: tamper ? body + ' ' : body
+    }), env, null, { now });
+  }
+
+  assert.equal((await deliver('stale', 'payment', charge, { age: 301 })).status, 401);
+  assert.equal((await deliver('edited', 'payment', charge, { tamper: true })).status, 401);
+  assert.equal((await (await deliver('pending', 'payment', { ...charge, status: 'Pending' })).json()).ignored, true);
+  assert.equal((await (await deliver('other-shop', 'payment', { ...charge, companyId: 'other' })).json()).ignored, true);
+  assert.equal((await deliver('charge', 'payment', charge)).status, 200);
+  assert.equal((await deliver('order', 'order', order)).status, 200);
+  assert.equal((await deliver('charge', 'payment', charge)).status, 200);
+  assert.equal((await deliver('charge', 'payment', refund)).status, 409);
+  assert.equal((await deliver('refund', 'payment', refund)).status, 200);
+
+  const requests = [];
+  const fetcher = async (input, options) => {
+    const url = new URL(input);
+    assert.equal(url.hostname, 'api.shopmonkey.cloud');
+    assert.equal(options.headers.authorization, 'Bearer ' + token);
+    requests.push(url.pathname);
+    if (url.pathname === '/v3/order') {
+      assert.equal(JSON.parse(url.searchParams.get('where')).companyId, order.companyId);
+      return Response.json({ success: true, data: [order] });
+    }
+    assert.equal(url.pathname, '/v3/integration/payment/search');
+    assert.equal(options.method, 'POST');
+    const where = JSON.parse(options.body).where;
+    assert.equal((where.createdDate || where.updatedDate).lt, now);
+    return Response.json({ success: true, data: [charge, refund, { ...charge, id: 'previous-month', createdDate: '2026-01-01', updatedDate: '2026-01-01' }] });
+  };
+  assert.deepEqual(await syncShopmonkeyBackfill(db, env, { fetcher, now }), { status: 'succeeded', processed: 3 });
+  assert.deepEqual(requests, ['/v3/order', '/v3/integration/payment/search', '/v3/integration/payment/search']);
+  const synced = await db.prepare('SELECT external_order_id, stat_date, customer_name FROM orders').all();
+  assert.deepEqual(synced.results, [{ external_order_id: order.id, stat_date: '2026-12-02', customer_name: 'Synthetic customer' }]);
+  const totals = await db.prepare('SELECT kind, amount_cents FROM order_transactions ORDER BY kind').all();
+  assert.deepEqual(totals.results, [{ kind: 'payment', amount_cents: 8500 }, { kind: 'refund', amount_cents: 2500 }]);
+  const newer = '2026-12-04T17:00:00.000Z';
+  const failingFetch = async () => new Response(null, { status: 429 });
+  assert.equal((await syncShopmonkeyBackfill(db, env, { fetcher: failingFetch, now: newer })).status, 'failed');
+  assert.equal((await db.prepare(
+    "SELECT json_extract(config_json, '$.backfill_cursor') AS cursor FROM integration_config WHERE provider='shopmonkey'"
+  ).first()).cursor, now);
+  db.close();
+});
 
 test('GA4 dashboard flags and consent govern collection and cancel queued sends', async () => {
   const { db, env, calls, fetcher } = createFixtureHarness();

@@ -74,6 +74,66 @@ export async function verifyShopmonkeySignature(headerValue, rawBody, secret, no
   return constantTimeEqualHex(expected, sig);
 }
 
+async function verifyV3Delivery(headers, deliveryId, rawBody, secret, nowMs) {
+  const timestamp = headers.get('webhook-timestamp') || '';
+  if (!deliveryId || !/^\d{1,12}$/.test(timestamp) || Math.abs(Math.floor(nowMs / 1000) - Number(timestamp)) > 300) {
+    return false;
+  }
+  try {
+    const bytes = secret.startsWith('whsec_')
+      ? Uint8Array.from(atob(secret.slice(6)), char => char.charCodeAt(0))
+      : new TextEncoder().encode(secret);
+    const key = await crypto.subtle.importKey('raw', bytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['verify']);
+    const signedBytes = new TextEncoder().encode(`${deliveryId}.${timestamp}.${rawBody}`);
+    for (const signature of (headers.get('webhook-signature') || '').split(/\s+/)) {
+      const match = /^v1,([A-Za-z0-9+/]{43}=)$/.exec(signature);
+      if (!match) continue;
+      const supplied = Uint8Array.from(atob(match[1]), char => char.charCodeAt(0));
+      if (await crypto.subtle.verify('HMAC', key, supplied, signedBytes)) return true;
+    }
+  } catch {
+    return false;
+  }
+  return false;
+}
+
+function v3Record(table, data, state) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Missing Shopmonkey record data.');
+  if ((state.company_id && state.company_id !== data.companyId) ||
+      (state.location_id && state.location_id !== data.locationId)) return null;
+  if (table === 'order') {
+    if (data.deleted === true) return null;
+    const id = cleanId(data.id);
+    if (!id) throw new Error('Missing Shopmonkey order ID.');
+    return {
+      external_order_id: id,
+      order_created_at: data.orderCreatedDate || data.createdDate,
+      customer_name: typeof data.generatedCustomerName === 'string' ? data.generatedCustomerName : '',
+      vehicle: typeof data.generatedVehicleName === 'string' ? data.generatedVehicleName : ''
+    };
+  }
+  if (table !== 'payment' || data.status !== 'Succeeded' || !['Charge', 'Refund'].includes(data.transactionType)) return null;
+  const orderId = cleanId(data.orderId);
+  const paymentId = cleanId(data.id);
+  const amount = data.transactionType === 'Refund' ? Math.abs(data.amountCents) : data.amountCents;
+  const occurred = data.recordedDate || data.createdDate;
+  if (!orderId || !paymentId || !Number.isSafeInteger(data.amountCents) || amount <= 0 ||
+      typeof occurred !== 'string' || Number.isNaN(Date.parse(occurred))) {
+    throw new Error('Invalid successful Shopmonkey payment record.');
+  }
+  return {
+    external_order_id: orderId,
+    order_created_at: occurred,
+    transactions: [{
+      id: paymentId,
+      kind: data.transactionType === 'Refund' ? 'refund' : 'payment',
+      amount_cents: amount,
+      occurred_at: occurred,
+      external_receipt_ref: data.checkNumber || (data.receiptNumber == null ? '' : String(data.receiptNumber))
+    }]
+  };
+}
+
 export async function createOrLinkOrder(
   db,
   {
@@ -84,6 +144,7 @@ export async function createOrLinkOrder(
     customerName = '',
     vehicle = '',
     service = 'general',
+    orderCreatedAt,
     actorEmail = 'system',
     now = nowIso()
   }
@@ -114,7 +175,8 @@ export async function createOrLinkOrder(
       ? existing.attribution_json
       : inquiry?.attribution_json || '{}';
   const orderService = SERVICE_TOPICS.includes(service) ? service : inquiry?.service || existing?.service || 'general';
-  const orderDate = inquiry?.stat_date || existing?.stat_date || statDate(now);
+  const orderDate = inquiry?.stat_date || existing?.stat_date ||
+    statDate(Number.isFinite(Date.parse(orderCreatedAt)) ? new Date(orderCreatedAt).toISOString() : now);
 
   if (existing) {
     await db.batch([
@@ -532,6 +594,7 @@ export async function processShopmonkeyRecord(db, record, { recordedBy = 'shopmo
       customerName: record.customer_name || '',
       vehicle: record.vehicle || '',
       service: record.service || 'general',
+      orderCreatedAt: record.order_created_at,
       actorEmail: recordedBy,
       now
     });
@@ -543,6 +606,12 @@ export async function processShopmonkeyRecord(db, record, { recordedBy = 'shopmo
       .bind(extOrderId, now, order.id)
       .run();
     order = await db.prepare('SELECT * FROM orders WHERE id = ?').bind(order.id).first();
+  }
+  if ((!order.customer_name && record.customer_name) || (!order.vehicle && record.vehicle)) {
+    await db.prepare(
+      `UPDATE orders SET customer_name = COALESCE(NULLIF(customer_name,''), ?),
+        vehicle = COALESCE(NULLIF(vehicle,''), ?), updated_at = ? WHERE id = ?`
+    ).bind(record.customer_name || '', record.vehicle || '', now, order.id).run();
   }
 
   const results = [];
@@ -565,6 +634,7 @@ export async function processShopmonkeyRecord(db, record, { recordedBy = 'shopmo
       recordedBy,
       now
     });
+    if (!res.ok) return res;
     results.push(res);
   }
   return { ok: true, order, transactions: results };
@@ -590,8 +660,14 @@ export async function handleShopmonkeyWebhook(request, env, { now = nowIso() } =
   const rawBody = await request.text();
   if (rawBody.length > 65536) return jsonResponse(413, { error: 'Webhook payload too large' });
 
-  const sigHeader = request.headers.get('x-shopmonkey-signature') || '';
-  const validSig = await verifyShopmonkeySignature(sigHeader, rawBody, secrets.webhook_secret, new Date(now).getTime());
+  const headers = request.headers;
+  const isV3 = ['webhook-id', 'webhook-signature', 'webhook-timestamp', 'webhook-version'].some(name => headers.has(name));
+  const rawDeliveryId = headers.get('webhook-id');
+  const deliveryId = cleanId(rawDeliveryId);
+  const nowMs = new Date(now).getTime();
+  const validSig = isV3
+    ? rawDeliveryId === deliveryId && await verifyV3Delivery(headers, deliveryId, rawBody, secrets.webhook_secret, nowMs)
+    : await verifyShopmonkeySignature(headers.get('x-shopmonkey-signature'), rawBody, secrets.webhook_secret, nowMs);
   if (!validSig) {
     return jsonResponse(401, { error: 'Invalid Shopmonkey webhook signature.' });
   }
@@ -603,7 +679,23 @@ export async function handleShopmonkeyWebhook(request, env, { now = nowIso() } =
     return jsonResponse(400, { error: 'Malformed webhook JSON' });
   }
 
-  const webhookEventId = cleanId(payload.event_id || payload.id, 128);
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return jsonResponse(400, { error: 'Malformed webhook object.' });
+  }
+  let record = payload;
+  if (isV3) {
+    if (headers.get('webhook-version') !== '3' || String(payload.apiVersion) !== '3' ||
+        !['INSERT', 'UPDATE', 'DELETE'].includes(payload.operation)) {
+      return jsonResponse(400, { error: 'Unsupported Shopmonkey webhook version or operation.' });
+    }
+    try {
+      record = payload.operation === 'DELETE' ? null : v3Record(payload.table, payload.data, state);
+    } catch (err) {
+      return jsonResponse(400, { error: err.message });
+    }
+    if (!record) return jsonResponse(200, { ok: true, ignored: true });
+  }
+  const webhookEventId = isV3 ? deliveryId : cleanId(payload.event_id || payload.id, 128);
   if (!webhookEventId) return jsonResponse(400, { error: 'Missing webhook event_id' });
 
   const reqHash = await hashPayload(payload);
@@ -613,7 +705,7 @@ export async function handleShopmonkeyWebhook(request, env, { now = nowIso() } =
     return jsonResponse(idem.status, idem.body);
   }
 
-  const outcome = await processShopmonkeyRecord(env.DB, payload, { recordedBy: 'shopmonkey_webhook', now });
+  const outcome = await processShopmonkeyRecord(env.DB, record, { recordedBy: 'shopmonkey_webhook', now });
   if (!outcome.ok) return jsonResponse(outcome.status || 400, { error: outcome.error });
 
   const responseBody = {
@@ -632,6 +724,54 @@ export async function handleShopmonkeyWebhook(request, env, { now = nowIso() } =
     .run();
 
   return jsonResponse(200, responseBody);
+}
+
+async function syncV3Records(db, resource, state, base, token, since, now, fetcher) {
+  const limit = 50;
+  const isPayment = resource === 'payment';
+  const candidates = new Set();
+  let processed = 0;
+  for (const dateField of isPayment ? ['createdDate', 'updatedDate'] : ['updatedDate']) {
+    const where = {
+      [dateField]: { gte: since, lt: now },
+      ...(state.company_id ? { companyId: state.company_id } : {}),
+      ...(state.location_id ? { locationId: state.location_id } : {})
+    };
+    const sort = { [dateField]: 'asc', id: 'asc' };
+    const seen = new Set();
+    for (let skip = 0; ; skip += limit) {
+      const url = new URL(base + (isPayment ? '/integration/payment/search' : '/order'));
+      const headers = { authorization: `Bearer ${token}`, accept: 'application/json' };
+      const options = { headers, signal: AbortSignal.timeout(15000) };
+      if (isPayment) {
+        options.method = 'POST'; // Shopmonkey exposes this as a read-only search.
+        options.headers['content-type'] = 'application/json';
+        options.body = JSON.stringify({ where, orderBy: sort, limit, skip });
+      } else {
+        url.search = new URLSearchParams({ where: JSON.stringify(where), orderby: JSON.stringify(sort), limit, skip }).toString();
+      }
+      const res = await fetcher(url.href, options);
+      if (!res.ok) throw new Error(`Shopmonkey ${resource} API HTTP ${res.status}`);
+      const body = await res.json();
+      if (body.success === false || !Array.isArray(body.data)) throw new Error(`Invalid Shopmonkey ${resource} response`);
+      for (const row of body.data) {
+        const id = cleanId(row?.id);
+        if (!id || seen.has(id)) throw new Error(`Shopmonkey ${resource} pagination did not return distinct records`);
+        seen.add(id);
+        // Some accounts may ignore API filters. Bound what is actually imported.
+        const date = Date.parse(row[dateField]);
+        if (!Number.isFinite(date) || date < Date.parse(since) || date >= Date.parse(now) || candidates.has(id)) continue;
+        const record = v3Record(resource, row, state);
+        if (!record) continue;
+        const result = await processShopmonkeyRecord(db, record, { recordedBy: 'shopmonkey_backfill', now });
+        if (!result.ok) throw new Error(`Shopmonkey ${resource} could not be reconciled`);
+        candidates.add(id);
+        processed++;
+      }
+      if (body.data.length < limit) break;
+    }
+  }
+  return processed;
 }
 
 export async function syncShopmonkeyBackfill(db, env, { fetcher = fetch, now = nowIso() } = {}) {
@@ -666,26 +806,14 @@ export async function syncShopmonkeyBackfill(db, env, { fetcher = fetch, now = n
   try {
     const baseUrl = env.SHOPMONKEY_API_BASE || 'https://api.shopmonkey.cloud/v3';
     const since = state.backfill_cursor || addDaysIso(now, -30);
-    const res = await fetcher(`${baseUrl}/orders?updatedAfter=${encodeURIComponent(since)}`, {
-      headers: {
-        authorization: `Bearer ${secrets.api_token}`,
-        accept: 'application/json'
-      },
-      signal: AbortSignal.timeout(15000)
-    });
-    if (!res.ok) throw new Error(`Shopmonkey API HTTP ${res.status}`);
-    const body = await res.json();
-    const records = Array.isArray(body?.data) ? body.data : Array.isArray(body?.orders) ? body.orders : [];
-    let processed = 0;
-    for (const rec of records) {
-      await processShopmonkeyRecord(db, rec, { recordedBy: 'shopmonkey_backfill', now });
-      processed++;
-    }
-
-    const cfgRow = await getIntegrationConfig(db, 'shopmonkey');
-    const nextCfg = { ...(cfgRow?.config || {}), backfill_cursor: now };
+    const orders = await syncV3Records(db, 'order', state, baseUrl, secrets.api_token, since, now, fetcher);
+    const payments = await syncV3Records(db, 'payment', state, baseUrl, secrets.api_token, since, now, fetcher);
+    const processed = orders + payments;
     await db.batch([
-      db.prepare(`UPDATE integration_config SET config_json = ?, updated_at = ? WHERE provider = 'shopmonkey'`).bind(JSON.stringify(nextCfg), now),
+      db.prepare(
+        `UPDATE integration_config SET config_json = json_set(config_json, '$.backfill_cursor', ?), updated_at = ?
+         WHERE provider = 'shopmonkey' AND COALESCE(json_extract(config_json, '$.backfill_cursor'), '') < ?`
+      ).bind(now, now, now),
       db
         .prepare(
           `INSERT INTO integration_sync_runs (id, provider, operation, status, records_processed, error_message, started_at, finished_at)
