@@ -5,6 +5,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../server/worker.mjs';
+import { drainOutboundJobs } from '../server/outbound.mjs';
+import { encryptSecrets } from '../server/secrets.mjs';
 import { signShopmonkeyPayload } from '../server/shopmonkey.mjs';
 import { createTestD1, createTestR2 } from './helpers/d1-sqlite-shim.mjs';
 
@@ -100,7 +102,7 @@ function createFixtureHarness({ turnstileAnalyticsPass = true, delivrFailFirst =
     }
     if (u.includes('google-analytics.com/mp/collect')) {
       calls.ga4.push({ url: u, body: JSON.parse(options.body) });
-      return new Response('', { status: 204 });
+      return new Response(null, { status: 204 });
     }
     if (u.includes('graph.facebook.com') && u.includes('/events')) {
       metaCapiAttempts++;
@@ -197,6 +199,47 @@ function createFixtureHarness({ turnstileAnalyticsPass = true, delivrFailFirst =
 
   return { db, r2, env, calls, fetcher };
 }
+
+test('GA4 dashboard flags and consent govern collection and cancel queued sends', async () => {
+  const { db, env, calls, fetcher } = createFixtureHarness();
+  const now = '2026-11-25T16:00:00.000Z';
+  const secret = await encryptSecrets(env, 'ga4', { api_secret: 'fixture-secret' });
+  await db.prepare(
+    `UPDATE integration_config SET enabled=1, config_json=?, secrets_ciphertext=?, secrets_iv=? WHERE provider='ga4'`
+  ).bind(JSON.stringify({ measurement_id: 'G-FIXTURE', client_enabled: true, mp_enabled: true }), secret.ciphertext, secret.iv).run();
+  let cookies = '';
+  async function post(path, body) {
+    const response = await worker.fetch(new Request(ORIGIN + path, {
+      method: 'POST',
+      headers: { origin: ORIGIN, cookie: cookies, 'content-type': 'application/json', 'user-agent': 'Mozilla/5.0 Chrome/149.0' },
+      body: JSON.stringify(body)
+    }), env, null, { fetcher, now });
+    assert.equal(response.status, 200);
+    cookies = cookieJarFromHeaders(response.headers, cookies);
+    return response.json();
+  }
+  const denied = await post('/api/collect/session', { consent: { analytics: 'denied' } });
+  assert.deepEqual(denied.ga4, { enabled: false });
+  const accepted = await post('/api/collect/consent', { analytics: 'granted' });
+  assert.deepEqual(accepted.ga4, { enabled: true, measurement_id: 'G-FIXTURE' });
+  const pageEvent = (event_id) => ({ event_id, event_type: 'page_view', page_path: '/contact/' });
+  const browserView = await post('/api/collect/events', { nonce: denied.event_nonce, events: [pageEvent('browser-view')] });
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM outbound_jobs WHERE job_type='ga4_mp'").first()).n, 0);
+  await db.prepare("UPDATE integration_config SET config_json=json_set(config_json,'$.client_enabled',0) WHERE provider='ga4'").run();
+  const mpView = await post('/api/collect/events', { nonce: browserView.next_event_nonce, events: [pageEvent('mp-view')] });
+  assert.equal((await drainOutboundJobs(db, env, { fetcher, now })).succeeded, 1);
+  assert.equal(calls.ga4.length, 1);
+  const queued = await post('/api/collect/events', { nonce: mpView.next_event_nonce, events: [pageEvent('withdrawn-view')] });
+  assert.equal((await db.prepare("SELECT status FROM outbound_jobs WHERE entity_id='withdrawn-view'").first()).status, 'pending');
+  const withdrawn = await post('/api/collect/consent', { analytics: 'denied' });
+  assert.deepEqual(withdrawn.ga4, { enabled: false });
+  await post('/api/collect/events', { nonce: queued.next_event_nonce, events: [pageEvent('after-withdrawal')] });
+  await post('/api/collect/consent', { analytics: 'granted' });
+  await drainOutboundJobs(db, env, { fetcher, now });
+  assert.equal(calls.ga4.length, 1);
+  assert.equal((await db.prepare("SELECT status FROM outbound_jobs WHERE entity_id='withdrawn-view'").first()).status, 'skipped_disconnected');
+  assert.equal(await db.prepare("SELECT status FROM outbound_jobs WHERE entity_id='after-withdrawal'").first(), null);
+});
 
 test('Acceptance 1 & 2: Tint-to-PPF journey, draft terminal guard, duplicate submission, independent vendor retry, and encrypted credentials', async () => {
   const { db, env, calls, fetcher } = createFixtureHarness({ metaFailFirst: true });

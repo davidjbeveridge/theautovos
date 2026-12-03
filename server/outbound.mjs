@@ -84,7 +84,19 @@ export async function deliverInquiryEmail(lead, env, fetcher = fetch) {
   return { status: 'succeeded', receipt: value.id };
 }
 
-async function dispatchGa4Mp(db, env, payload, fetcher) {
+async function dispatchGa4Mp(db, env, job, payload, fetcher) {
+  const session = await db.prepare(
+    `SELECT s.consent_analytics, q.status
+     FROM outbound_jobs q
+     JOIN analytics_sessions s ON s.session_id = COALESCE(
+       (SELECT session_id FROM inquiries WHERE id = q.entity_id),
+       (SELECT session_id FROM journey_events WHERE event_id = q.entity_id)
+     )
+     WHERE q.id = ?`
+  ).bind(job.id).first();
+  if (session?.consent_analytics !== 'granted' || !['pending', 'retry'].includes(session.status)) {
+    return { status: 'disconnected', error: 'Analytics consent unavailable or withdrawn' };
+  }
   const cfg = await getIntegrationConfig(db, 'ga4');
   const measurementId = cfg?.config?.measurement_id || env.ANALYTICS_ID || '';
   const secrets = await resolveProviderSecrets(db, env, 'ga4', { api_secret: 'GA4_API_SECRET' });
@@ -99,7 +111,7 @@ async function dispatchGa4Mp(db, env, payload, fetcher) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       client_id: payload.client_id,
-      non_personalized_ads: true,
+      consent: { ad_user_data: 'DENIED', ad_personalization: 'DENIED' },
       events: payload.events
     }),
     signal: AbortSignal.timeout(10_000)
@@ -300,7 +312,7 @@ export async function drainOutboundJobs(db, env, { fetcher = fetch, now = nowIso
       if (job.job_type === 'email_notification') {
         result = await deliverInquiryEmail(payload, env, fetcher);
       } else if (job.job_type === 'ga4_mp') {
-        result = await dispatchGa4Mp(db, env, payload, fetcher);
+        result = await dispatchGa4Mp(db, env, job, payload, fetcher);
       } else if (job.job_type === 'meta_capi') {
         result = await dispatchMetaCapi(db, env, payload, fetcher);
       } else if (job.job_type === 'google_ads') {

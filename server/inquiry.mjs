@@ -200,18 +200,20 @@ export async function handleInquiry(
     };
     const leadPayloadHash = await hashPayload(leadEventPayload);
 
+    const metaCfg = await getIntegrationConfig(db, 'meta');
+    const gadsCfg = await getIntegrationConfig(db, 'google_ads');
+    const gaCfg = await getIntegrationConfig(db, 'ga4');
+    const ga4LeadQueued = Boolean(session?.consent_analytics === 'granted' && gaCfg?.enabled && gaCfg.config?.mp_enabled);
+
     const receipt = {
       state: 'accepted',
       id,
       transaction_id: transactionId,
       lead_event_id: leadEventId,
+      ga4_lead_queued: ga4LeadQueued,
       message:
         'Your inquiry was accepted for delivery. This is not a booking. If you do not hear back, contact the studio with this reference.'
     };
-
-    const metaCfg = await getIntegrationConfig(db, 'meta');
-    const gadsCfg = await getIntegrationConfig(db, 'google_ads');
-    const gaCfg = await getIntegrationConfig(db, 'ga4');
 
     const batch = [
       db
@@ -297,10 +299,9 @@ export async function handleInquiry(
     }
 
     // Enqueue eligible GA4 MP, Meta CAPI, and Google Ads lead jobs atomically.
-    const consentAnalytics = session?.consent_analytics === 'granted';
     const consentAdvertising = session?.consent_advertising === 'granted';
 
-    if (consentAnalytics && gaCfg?.enabled && gaCfg.config?.mp_enabled) {
+    if (ga4LeadQueued) {
       batch.push(
         db
           .prepare(
@@ -313,16 +314,13 @@ export async function handleInquiry(
             leadEventId,
             id,
             JSON.stringify({
-              client_id: session?.ga_client_id || visitorId || id,
+              client_id: /^\d{1,20}\.\d{1,20}$/.test(data.ga_client_id) ? data.ga_client_id : session.ga_client_id || visitorId,
               events: [
                 {
                   name: 'generate_lead',
                   params: {
-                    event_id: leadEventId,
-                    transaction_id: leadEventId,
                     service: lead.service,
-                    campaign_id: attribution.campaign_id || '',
-                    traffic_source: attribution.utm_source || attribution.platform || 'direct'
+                    ...(/^\d{1,15}$/.test(data.ga_session_id) ? { session_id: Number(data.ga_session_id) } : {})
                   }
                 }
               ]
