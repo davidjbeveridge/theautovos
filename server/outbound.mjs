@@ -111,7 +111,7 @@ async function dispatchGa4Mp(db, env, job, payload, fetcher) {
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       client_id: payload.client_id,
-      non_personalized_ads: true,
+      consent: { ad_user_data: 'DENIED', ad_personalization: 'DENIED' },
       events: payload.events
     }),
     signal: AbortSignal.timeout(10_000)
