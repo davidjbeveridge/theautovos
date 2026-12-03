@@ -411,8 +411,8 @@ const ADMIN_HTML = `<!doctype html>
                       </div>
                       <div class="adm-prop-row adm-prop-row--2">
                         <div class="adm-prop-pair">
-                          <label for="pm-page-id" class="adm-prop-label">Page ID</label>
-                          <input id="pm-page-id" name="page_id" type="text" placeholder="Integrations default">
+                          <label for="pm-page-id" class="adm-prop-label">FB Page ID</label>
+                          <input id="pm-page-id" name="page_id" type="text" placeholder="Facebook Page ID (default from Integrations)">
                         </div>
                         <div class="adm-prop-pair">
                           <label for="pm-cta" class="adm-prop-label">CTA</label>
@@ -2201,7 +2201,7 @@ const ADMIN_JS = `(() => {
         '<div class="adm-prop-group">' +
           '<div class="adm-prop-row"><label for="meta-pixel" class="adm-prop-label">Pixel ID</label><input id="meta-pixel" name="pixel_id" value="' + esc(i.meta?.config?.pixel_id || '') + '"></div>' +
           '<div class="adm-prop-row"><label for="meta-acct" class="adm-prop-label">Ad Account</label><input id="meta-acct" name="ad_account_id" placeholder="act_1234567890" value="' + esc(i.meta?.config?.ad_account_id || '') + '"></div>' +
-          '<div class="adm-prop-row"><label for="meta-page" class="adm-prop-label">Page ID</label><input id="meta-page" name="page_id" placeholder="Numeric Page ID" value="' + esc(i.meta?.config?.page_id || '') + '"></div>' +
+          '<div class="adm-prop-row"><label for="meta-page" class="adm-prop-label">FB Page ID</label><input id="meta-page" name="page_id" placeholder="Optional — for ad publishing only" value="' + esc(i.meta?.config?.page_id || '') + '"></div>' +
           '<div class="adm-prop-row"><label for="meta-token" class="adm-prop-label">User Token</label><input id="meta-token" name="secret_access_token" type="password" autocomplete="off" placeholder="Leave blank to keep stored"></div>' +
         '</div>' +
         '<div class="adm-check-row"><label class="adm-check"><input type="checkbox" name="spend_import_enabled" ' + (i.meta?.config?.spend_import_enabled ? 'checked' : '') + '> Spend sync</label><label class="adm-check"><input type="checkbox" name="capi_enabled" ' + (i.meta?.config?.capi_enabled ? 'checked' : '') + '> CAPI</label></div>' +
