@@ -56,7 +56,12 @@ try {
   const choice = page.locator('#analytics-choice');
   const decline = () => choice.getByRole('button', { name: 'No thanks', exact: true });
   const openChoices = () => page.getByRole('button', { name: 'Analytics choices', exact: true }).click();
-  const navigate = (target, route) => target.goto(origin + route, { waitUntil: 'networkidle' });
+  async function navigate(target, route) {
+    const session = target.waitForResponse(response =>
+      response.url() === origin + '/api/collect/session' && response.ok());
+    await target.goto(origin + route, { waitUntil: 'domcontentloaded' });
+    await session;
+  }
   const consent = value => page.waitForResponse(response =>
     response.url() === origin + '/api/collect/consent' &&
     response.request().postDataJSON().analytics === value && response.ok());
