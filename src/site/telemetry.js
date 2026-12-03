@@ -27,6 +27,8 @@
   const analyticsTurnstileKey = document.body.dataset.analyticsTurnstileKey || '';
 
   let sessionId = '';
+  let consentRevision = 0;
+  let consentRequest = Promise.resolve();
   let eventNonce = '';
   let pageViewSent = false;
   let flushQueue = [];
@@ -248,6 +250,7 @@
   }
 
   async function bootstrap() {
+    const revision = consentRevision;
     const consent = readConsentChoices();
     try {
       const res = await fetch('/api/collect/session', {
@@ -269,6 +272,11 @@
       eventNonce = data.event_nonce || '';
       delivrConfig = data.delivr || delivrConfig;
       metaPixel = data.meta_pixel || metaPixel;
+      if (revision === consentRevision) {
+        window.__avSetAnalyticsConfig?.(data.ga4);
+      } else {
+        void window.__avTelemetry.updateConsent(readConsentChoices());
+      }
       recordVisiblePageView();
       if (metaPixel.enabled) loadMetaPixelIfEnabled();
       if (delivrConfig.enabled) runDelivrCaptureIfEligible();
@@ -371,22 +379,29 @@
 
   // Expose minimal coordination bridge for client.js (consent updates & deduplicated Pixel Lead eventID)
   window.__avTelemetry = {
-    updateConsent: async (choices) => {
-      try {
-        const res = await fetch('/api/collect/consent', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ session_id: sessionId, ...choices, gpc: navigator.globalPrivacyControl === true })
-        });
-        if (res.ok) {
-          const data = await res.json().catch(() => ({}));
-          if (data.delivr) {
-            delivrConfig = data.delivr;
-            if (delivrConfig.enabled) runDelivrCaptureIfEligible();
+    updateConsent: (choices) => {
+      const revision = ++consentRevision;
+      consentRequest = consentRequest.then(async () => {
+        try {
+          const res = await fetch('/api/collect/consent', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            keepalive: true,
+            body: JSON.stringify({ session_id: sessionId, ...choices, gpc: navigator.globalPrivacyControl === true })
+          });
+          if (res.ok) {
+            const data = await res.json().catch(() => ({}));
+            if (revision !== consentRevision) return;
+            window.__avSetAnalyticsConfig?.(data.ga4);
+            if (data.delivr) {
+              delivrConfig = data.delivr;
+              if (delivrConfig.enabled) runDelivrCaptureIfEligible();
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      });
+      return consentRequest;
     },
     onLeadAccepted: (leadEventId, service) => {
       // Deduplicate browser Meta Pixel Lead with server CAPI using the exact server-issued event_id.

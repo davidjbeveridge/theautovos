@@ -156,6 +156,27 @@ function encodeConsentCookie(c) {
   return `analytics=${c.analytics}&advertising=${c.advertising}&matching=${c.matching}`;
 }
 
+async function clientGa4Config(db, env, consent) {
+  if (consent.analytics !== 'granted') return { enabled: false };
+  const cfg = await getIntegrationConfig(db, 'ga4');
+  const id = cfg?.config?.measurement_id || env.ANALYTICS_ID;
+  return cfg?.enabled && cfg.config?.client_enabled && /^G-[A-Z0-9]+$/.test(id)
+    ? { enabled: true, measurement_id: id }
+    : { enabled: false };
+}
+
+function revokeQueuedGa4(db, sessionId, now) {
+  return db.prepare(
+    `UPDATE outbound_jobs
+     SET status = 'skipped_disconnected', last_error = 'Analytics consent withdrawn', updated_at = ?
+     WHERE job_type = 'ga4_mp' AND status IN ('pending', 'retry')
+       AND entity_id IN (
+         SELECT event_id FROM journey_events WHERE session_id = ?
+         UNION ALL SELECT id FROM inquiries WHERE session_id = ?
+       )`
+  ).bind(now, sessionId, sessionId);
+}
+
 function sanitizeEventPayload(eventType, rawPayload) {
   if (rawPayload !== undefined && (typeof rawPayload !== 'object' || rawPayload === null || Array.isArray(rawPayload))) {
     return null;
@@ -292,8 +313,7 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
         .run();
       session = await db.prepare('SELECT * FROM analytics_sessions WHERE session_id = ?').bind(sessionId).first();
     } else {
-      await db
-        .prepare(
+      const updateSession = db.prepare(
           `UPDATE analytics_sessions
            SET consent_analytics = ?, consent_advertising = ?, consent_matching = ?, gpc = ?,
                ga_client_id = ?, ga_session_id = ?, last_seen_at = ?
@@ -308,8 +328,12 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
           gaSessionId,
           now,
           session.session_id
-        )
-        .run();
+        );
+      const updates = [updateSession];
+      if (session.consent_analytics === 'granted' && consent.analytics === 'denied') {
+        updates.push(revokeQueuedGa4(db, session.session_id, now));
+      }
+      await db.batch(updates);
       session = await db.prepare('SELECT * FROM analytics_sessions WHERE session_id = ?').bind(session.session_id).first();
     }
 
@@ -332,7 +356,7 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
     const eventNonce = await issueNonce(db, session.session_id, 'events', now, 30 * 60 * 1000);
 
     const metaCfg = await getIntegrationConfig(db, 'meta');
-    const gaCfg = await getIntegrationConfig(db, 'ga4');
+    const ga4 = await clientGa4Config(db, env, consent);
 
     const setCookies = [
       serializeCookie('av_sid', session.session_id, { httpOnly: true, secure, sameSite: 'Lax', maxAge: 86400 }),
@@ -356,10 +380,7 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
           consent.advertising === 'granted' && metaCfg?.enabled && metaCfg.config?.pixel_enabled && metaCfg.config?.pixel_id
             ? { enabled: true, pixel_id: metaCfg.config.pixel_id }
             : { enabled: false, pixel_id: '' },
-        ga4:
-          consent.analytics === 'granted' && gaCfg?.enabled && gaCfg.config?.client_enabled && (gaCfg.config?.measurement_id || env.ANALYTICS_ID)
-            ? { enabled: true, measurement_id: gaCfg.config.measurement_id || env.ANALYTICS_ID }
-            : { enabled: false, measurement_id: env.ANALYTICS_ID || '' }
+        ga4
       },
       { 'set-cookie': setCookies }
     );
@@ -492,14 +513,15 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
             nextDelivrStatus = 'ineligible';
           }
         }
-        await db
-          .prepare(
+        const updateSession = db.prepare(
             `UPDATE analytics_sessions
              SET consent_analytics = ?, consent_advertising = ?, consent_matching = ?, gpc = ?, delivr_status = ?, last_seen_at = ?
              WHERE session_id = ?`
           )
-          .bind(consent.analytics, consent.advertising, consent.matching, gpc, nextDelivrStatus, now, sid)
-          .run();
+          .bind(consent.analytics, consent.advertising, consent.matching, gpc, nextDelivrStatus, now, sid);
+        const updates = [updateSession];
+        if (consent.analytics === 'denied') updates.push(revokeQueuedGa4(db, sid, now));
+        await db.batch(updates);
         const refreshed = await db.prepare('SELECT * FROM analytics_sessions WHERE session_id = ?').bind(sid).first();
         delivrCfg = clientDelivrConfig(refreshed, delivrState);
       }
@@ -511,7 +533,8 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
     if (consent.advertising === 'denied' && consent.analytics === 'denied') {
       setCookies.push(serializeCookie('av_vid', '', { httpOnly: true, secure, sameSite: 'Lax', maxAge: 0 }));
     }
-    return jsonResponse(200, { ok: true, consent, delivr: delivrCfg }, { 'set-cookie': setCookies });
+    const ga4 = sid ? await clientGa4Config(db, env, consent) : { enabled: false };
+    return jsonResponse(200, { ok: true, consent, delivr: delivrCfg, ga4 }, { 'set-cookie': setCookies });
   }
 
   // 4. POST /api/collect/delivr-capture — record restricted Delivr capture receipt for eligible future verified sessions.
@@ -642,7 +665,7 @@ export async function handleCollect(request, env, { fetcher = fetch, now = nowIs
 
       // Enqueue server-side GA4 Measurement Protocol engagement job when consented & eligible (non-bot).
       const botExcluded = session.traffic_class === 'known_bot' || session.traffic_class === 'suspected_automation';
-      if (session.consent_analytics === 'granted' && !botExcluded && gaCfg?.enabled && gaCfg.config?.mp_enabled) {
+      if (session.consent_analytics === 'granted' && !botExcluded && gaCfg?.enabled && gaCfg.config?.mp_enabled && !gaCfg.config?.client_enabled) {
         stmts.push(
           db
             .prepare(
