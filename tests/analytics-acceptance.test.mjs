@@ -215,6 +215,10 @@ test('Shopmonkey v3 signed deliveries and API backfill reconcile charges and ref
     `UPDATE integration_config SET enabled=1, mode='connected', config_json=?,
       secrets_ciphertext=?, secrets_iv=? WHERE provider='shopmonkey'`
   ).bind(JSON.stringify({ company_id: 'auto-vos-test' }), secret.ciphertext, secret.iv).run();
+  await db.prepare(
+    `UPDATE integration_config SET enabled=1, config_json=?
+      WHERE provider IN ('ga4', 'meta', 'google_ads')`
+  ).bind(JSON.stringify({ mp_enabled: true, capi_enabled: true, conversions_enabled: true })).run();
 
   const order = {
     id: 'sm-order-1', companyId: 'auto-vos-test', generatedCustomerName: 'Synthetic customer',
@@ -272,6 +276,7 @@ test('Shopmonkey v3 signed deliveries and API backfill reconcile charges and ref
   assert.deepEqual(synced.results, [{ external_order_id: order.id, stat_date: '2026-12-02', customer_name: 'Synthetic customer' }]);
   const totals = await db.prepare('SELECT kind, amount_cents FROM order_transactions ORDER BY kind').all();
   assert.deepEqual(totals.results, [{ kind: 'payment', amount_cents: 8500 }, { kind: 'refund', amount_cents: 2500 }]);
+  assert.equal((await db.prepare('SELECT count(*) AS n FROM outbound_jobs').first()).n, 0);
   const newer = '2026-12-04T17:00:00.000Z';
   const failingFetch = async () => new Response(null, { status: 429 });
   assert.equal((await syncShopmonkeyBackfill(db, env, { fetcher: failingFetch, now: newer })).status, 'failed');

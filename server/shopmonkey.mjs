@@ -568,7 +568,8 @@ export async function recordOrReconcileTransaction(
 
   await db.batch(batch);
   const totals = await recalculateOrderStatus(db, order.id, now);
-  await enqueuePaidJobConversions(db, order, txRow, now);
+  // Imported Shopmonkey payments are for first-party revenue reconciliation.
+  if (source !== 'shopmonkey') await enqueuePaidJobConversions(db, order, txRow, now);
 
   return { ok: true, status: 201, body: { ...receiptBody, order_totals: totals } };
 }
