@@ -6,6 +6,7 @@
 // - Multi-channel campaign control plane, retroactive backfill, and Tier 3 Meta/Google ad publishing
 
 import { ADMIN_CHARTS_JS } from './admin-charts.mjs';
+import { connectionsCss, connectionsPanel, wireConnections } from './admin-connections.mjs';
 
 function secHeaders(contentType) {
   return {
@@ -64,6 +65,10 @@ const ADMIN_HTML = `<!doctype html>
         <button type="button" role="tab" id="tab-integrations" aria-controls="panel-integrations" aria-selected="false" tabindex="-1" class="adm-nav-item" data-tab="integrations">
           <svg class="adm-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M2.5 4.5h11M2.5 8h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.4" fill="currentColor"/><circle cx="10.5" cy="8" r="1.4" fill="currentColor"/><circle cx="6.5" cy="11.5" r="1.4" fill="currentColor"/></svg>
           <span>Integrations</span>
+        </button>
+        <button type="button" role="tab" id="tab-connections" aria-controls="panel-connections" aria-selected="false" tabindex="-1" class="adm-nav-item" data-tab="connections">
+          <svg class="adm-ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><path d="M6 8.5 9 5.5a2.5 2.5 0 1 1 3.5 3.5L10 11.5M6 4.5 3.5 7a2.5 2.5 0 1 0 3.5 3.5l3-3"/></svg>
+          <span>Connections</span>
         </button>
       </nav>
 
@@ -802,6 +807,7 @@ Installed by appointment with clean edges and clear pricing.</textarea>
           <div id="integrations-grid" class="adm-int-grid"></div>
           <div id="failures-box"></div>
         </section>
+        ${connectionsPanel}
       </main>
     </div>
   </div>
@@ -834,6 +840,10 @@ Installed by appointment with clean edges and clear pricing.</textarea>
             <option value="caleb">Caleb (Owner)</option>
             <option value="makelark">MakeLark (Admin)</option>
           </select>
+        </div>
+        <div class="adm-prop-row">
+          <label for="delivr-max-charge" class="adm-prop-label">Maximum charge (USD)</label>
+          <input id="delivr-max-charge" name="max_charge" type="number" min="0.01" step="0.01" required>
         </div>
       </div>
       <div class="adm-dialog-actions">
@@ -1431,7 +1441,8 @@ const ADMIN_JS = `(() => {
     performance: 'Performance',
     journeys: 'Journeys & Drafts',
     orders: 'Orders & Recovery',
-    integrations: 'Integrations'
+    integrations: 'Integrations',
+    connections: 'Connections'
   };
 
   // Human-readable display maps (JACQUES rule: never expose raw enum slugs to users)
@@ -1570,6 +1581,8 @@ const ADMIN_JS = `(() => {
   }
 
   // ==================== NAVIGATION ====================
+  const loadConnections = (${wireConnections.toString()})({ api, showStatus });
+
   function activateTab(tabId) {
     state.activeTab = tabId;
     $('#toolbar-title').textContent = TAB_TITLES[tabId] || 'Dashboard';
@@ -1583,6 +1596,7 @@ const ADMIN_JS = `(() => {
     $$('.adm-panel').forEach((panel) => {
       panel.hidden = panel.id !== 'panel-' + tabId;
     });
+    if (tabId === 'connections') void loadConnections();
     if (tabId === 'performance') renderPerformanceCharts();
     if (tabId === 'campaigns') renderCampaignComparison();
   }
@@ -2654,6 +2668,7 @@ const ADMIN_JS = `(() => {
     const count = state.selectedSessions.size;
     $('#delivr-dialog-summary').textContent =
       'You selected ' + count + ' captured session(s) for Delivr resolution. This action requires confirmation and checks monthly budget caps.';
+    $('#delivr-max-charge').value = '';
     $('#delivr-dialog').showModal();
   });
   $('#delivr-cancel').addEventListener('click', () => $('#delivr-dialog').close('cancel'));
@@ -2668,6 +2683,7 @@ const ADMIN_JS = `(() => {
         body: JSON.stringify({
           session_ids: Array.from(state.selectedSessions),
           payer: $('#delivr-payer').value,
+          max_charge_cents: Math.round(Number($('#delivr-max-charge').value) * 100),
           transaction_id: crypto.randomUUID()
         })
       });
@@ -2701,7 +2717,7 @@ const ADMIN_JS = `(() => {
   });
 
   const initialHash = String(location.hash || '').replace(/^#/, '');
-  if (['campaigns', 'performance', 'journeys', 'orders', 'integrations'].includes(initialHash)) {
+  if (Object.hasOwn(TAB_TITLES, initialHash)) {
     activateTab(initialHash);
   }
   loadAll();
@@ -2716,7 +2732,7 @@ export function handleAdminAsset(request) {
     return new Response(ADMIN_HTML, { status: 200, headers: secHeaders('text/html; charset=utf-8') });
   }
   if (pathname === '/admin/app.css') {
-    return new Response(ADMIN_CSS, { status: 200, headers: secHeaders('text/css; charset=utf-8') });
+    return new Response(ADMIN_CSS + connectionsCss, { status: 200, headers: secHeaders('text/css; charset=utf-8') });
   }
   if (pathname === '/admin/charts.js') {
     return new Response(ADMIN_CHARTS_JS, { status: 200, headers: secHeaders('application/javascript; charset=utf-8') });

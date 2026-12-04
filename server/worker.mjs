@@ -6,6 +6,8 @@ import { handleCollect, recordEdgeDocumentRequest } from './collect.mjs';
 import { jsonResponse, nowIso } from './db.mjs';
 import { handleDrafts } from './drafts.mjs';
 import { handleInquiry, productionDependencies } from './inquiry.mjs';
+import { handleMcp } from './mcp.mjs';
+import { authorizeMcp, authorizePath, handleMcpOAuth, purgeExpiredMcpOAuth } from './mcp-oauth.mjs';
 import { drainOutboundJobs } from './outbound.mjs';
 import { runAnalyticsRollups, runRetentionAndArchive } from './rollups.mjs';
 import { handleShopmonkeyWebhook, syncShopmonkeyBackfill } from './shopmonkey.mjs';
@@ -28,7 +30,13 @@ export default {
       return Response.redirect(url.toString(), 308);
     }
 
-    // Protected Owner Dashboard & Admin APIs (Cloudflare Access JWT + Caleb/David email allowlist).
+    if (url.pathname === '/mcp') return handleMcp(request, env, { fetcher, now });
+    if (url.pathname.startsWith('/mcp/oauth/') || url.pathname.startsWith('/.well-known/oauth-')) {
+      const response = await handleMcpOAuth(request, env, { now });
+      if (response) return response;
+    }
+
+    // Dashboard, APIs and interactive OAuth consent use the same Cloudflare Access identity.
     if (url.pathname === '/admin' || url.pathname.startsWith('/admin/') || url.pathname.startsWith('/api/admin/')) {
       const auth = await authenticateAdminRequest(request, env, {
         fetcher,
@@ -39,6 +47,7 @@ export default {
       if (!auth.ok) {
         return jsonResponse(auth.status, { error: auth.error }, { 'x-robots-tag': 'noindex, nofollow' });
       }
+      if (url.pathname === authorizePath) return authorizeMcp(request, env, auth.operator, { now });
       if (url.pathname.startsWith('/api/admin/')) {
         return handleAdminApi(request, env, auth.operator, { fetcher, now });
       }
@@ -100,6 +109,7 @@ export default {
         ads = await syncAllAdCampaigns(env.DB, env, { fetcher, now });
         shopmonkey = await syncShopmonkeyBackfill(env.DB, env, { fetcher, now });
         retention = await runRetentionAndArchive(env.DB, env, { now });
+        await purgeExpiredMcpOAuth(env.DB, now);
       }
       return { outbox, rollups, ads, shopmonkey, retention };
     };
