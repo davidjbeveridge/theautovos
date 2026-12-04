@@ -121,6 +121,10 @@ export function jsonResponse(status, data, extraHeaders = {}) {
 }
 
 export async function readBoundedJson(request, maxBytes = 32768) {
+  return JSON.parse(await readBoundedText(request, maxBytes));
+}
+
+export async function readBoundedText(request, maxBytes = 32768) {
   const contentLength = Number(request.headers.get('content-length') || 0);
   if (contentLength > maxBytes) {
     const err = new Error('large');
@@ -157,7 +161,7 @@ export async function readBoundedJson(request, maxBytes = 32768) {
     bytes.set(part, offset);
     offset += part.length;
   }
-  return JSON.parse(new TextDecoder().decode(bytes));
+  return new TextDecoder().decode(bytes);
 }
 
 export function normalizeCanonicalPath(input) {

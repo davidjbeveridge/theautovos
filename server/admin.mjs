@@ -1,6 +1,9 @@
 // Protected Owner & Admin Dashboard API (/api/admin/*).
-// Every route requires verified Cloudflare Access identity (Caleb owner or David admin).
+// Called by the Access-protected Worker and by scoped MCP connections.
 
+import { matchDashboardAction } from './admin-routes.mjs';
+import { addDashboardUser, listDashboardUsers } from './dashboard-users.mjs';
+import { claimMcpGrant, createMcpGrant, listMcpGrants, revokeMcpGrant } from './mcp-grants.mjs';
 import { syncAllAdCampaigns } from './ad-sync.mjs';
 import {
   backfillManagedCampaign,
@@ -47,8 +50,8 @@ async function flushSmallDirtyQueue(db, now) {
   }
 }
 
-async function handleOverview(db, env, days, now) {
-  await flushSmallDirtyQueue(db, now);
+async function handleOverview(db, env, days, now, refresh) {
+  if (refresh) await flushSmallDirtyQueue(db, now);
   const sinceDate = statDate(addDaysIso(now, -(days - 1)));
 
   const siteRows =
@@ -326,8 +329,8 @@ async function handleOverview(db, env, days, now) {
   };
 }
 
-async function handleCampaigns(db, days, now) {
-  await flushSmallDirtyQueue(db, now);
+async function handleCampaigns(db, days, now, refresh) {
+  if (refresh) await flushSmallDirtyQueue(db, now);
   const sinceDate = statDate(addDaysIso(now, -(days - 1)));
 
   const rollups =
@@ -500,7 +503,7 @@ async function handleJourneyDetail(db, id) {
     },
     touches,
     events: events.map((e) => ({ ...e, payload: JSON.parse(e.payload_json || '{}') })),
-    drafts,
+    drafts: drafts.map(({ token_hash, ...draft }) => draft),
     inquiries: inquiries.map((i) => ({ ...i, attribution: JSON.parse(i.attribution_json || '{}') })),
     recovery_attempts: recovery,
     orders: orders.map((o) => ({ ...o, attribution: JSON.parse(o.attribution_json || '{}') }))
@@ -608,8 +611,8 @@ async function handleIntegrationUpdate(db, env, provider, actorEmail, body, now)
   };
 }
 
-async function handleTimeseries(db, days, now) {
-  await flushSmallDirtyQueue(db, now);
+async function handleTimeseries(db, days, now, refresh) {
+  if (refresh) await flushSmallDirtyQueue(db, now);
   const sinceDate = statDate(addDaysIso(now, -(days - 1)));
   const siteDaily =
     (
@@ -705,58 +708,92 @@ async function handleTimeseries(db, days, now) {
   };
 }
 
-export async function handleAdminApi(request, env, operator, { fetcher = fetch, now = nowIso() } = {}) {
+export async function handleAdminApi(request, env, operator, { fetcher = fetch, now = nowIso(), mcpScopes = null } = {}) {
   const url = new URL(request.url);
   const db = env?.DB;
   if (!db) return addSecurityHeaders(jsonResponse(503, { error: 'D1 database is not bound.' }));
 
-  const path = url.pathname;
+  const get = request.method === 'GET';
+  if (!get && !['POST', 'PUT', 'PATCH'].includes(request.method)) {
+    return addSecurityHeaders(jsonResponse(405, { error: 'Method not allowed' }));
+  }
+  let body = {};
+  if (!get) {
+    const origin = request.headers.get('origin');
+    if (origin && origin !== url.origin) {
+      return addSecurityHeaders(jsonResponse(403, { error: 'Cross-origin dashboard changes are forbidden.' }));
+    }
+    if (!request.headers.get('content-type')?.includes('application/json')) {
+      return addSecurityHeaders(jsonResponse(415, { error: 'A JSON request body is required.' }));
+    }
+    try {
+      body = await readBoundedJson(request, 65536);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error('object required');
+    } catch (err) {
+      return addSecurityHeaders(jsonResponse(err.code === 'large' ? 413 : 400, { error: 'Invalid JSON payload' }));
+    }
+  }
+  const reply = (result) => addSecurityHeaders(jsonResponse(result.status, result));
 
-  if (request.method === 'GET' && path === '/api/admin/me') {
+  // Claiming reveals a secret once and requires the owner's interactive Access sign-in.
+  const claim = /^\/api\/admin\/mcp-tokens\/([a-zA-Z0-9_-]{8,128})\/claim$/.exec(url.pathname);
+  if (!mcpScopes && request.method === 'POST' && claim) return reply(await claimMcpGrant(db, claim[1], operator.email, now));
+
+  const match = matchDashboardAction(request.method, url.pathname, body);
+  if (!match) return addSecurityHeaders(jsonResponse(404, { error: 'Unknown admin API endpoint' }));
+  const { route, ids: [recordId, channelId] } = match;
+  const action = route.name;
+  const missing = (scope) => reply({ status: 403, error: 'This connection needs ' + scope + ' permission.' });
+  if (mcpScopes && !mcpScopes.includes(route.scope)) return missing(route.scope);
+
+  if (action === 'get_current_operator') {
     return addSecurityHeaders(jsonResponse(200, { operator }));
   }
 
-  if (request.method === 'GET' && path === '/api/admin/overview') {
+  if (action === 'get_analytics_overview') {
     const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
-    return addSecurityHeaders(jsonResponse(200, await handleOverview(db, env, days, now)));
+    const overview = await handleOverview(db, env, days, now, !mcpScopes);
+    if (mcpScopes && !mcpScopes.includes('integrations:read')) {
+      const { integrations, sync_failures, ...analytics } = overview;
+      return addSecurityHeaders(jsonResponse(200, analytics));
+    }
+    return addSecurityHeaders(jsonResponse(200, overview));
   }
 
-  if (request.method === 'GET' && path === '/api/admin/campaigns') {
+  if (action === 'get_campaign_performance') {
     const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
-    return addSecurityHeaders(jsonResponse(200, await handleCampaigns(db, days, now)));
+    return addSecurityHeaders(jsonResponse(200, await handleCampaigns(db, days, now, !mcpScopes)));
   }
 
-  if (request.method === 'GET' && path === '/api/admin/timeseries') {
+  if (action === 'get_analytics_timeseries') {
     const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
-    return addSecurityHeaders(jsonResponse(200, await handleTimeseries(db, days, now)));
+    return addSecurityHeaders(jsonResponse(200, await handleTimeseries(db, days, now, !mcpScopes)));
   }
 
-  if (request.method === 'GET' && path === '/api/admin/managed-campaigns') {
+  if (action === 'list_managed_campaigns') {
     const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
     return addSecurityHeaders(jsonResponse(200, { window_days: days, campaigns: await listManagedCampaigns(db, env, { days, now }) }));
   }
 
-  const mcDetailMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})$/);
-  if (request.method === 'GET' && mcDetailMatch) {
+  if (action === 'get_managed_campaign') {
     const days = Math.min(365, Math.max(1, Math.floor(Number(url.searchParams.get('days') || 30))));
-    const detail = await getManagedCampaignDetail(db, env, mcDetailMatch[1], { days, now });
+    const detail = await getManagedCampaignDetail(db, env, recordId, { days, now });
     if (!detail) return addSecurityHeaders(jsonResponse(404, { error: 'Campaign not found.' }));
     return addSecurityHeaders(jsonResponse(200, { campaign: detail }));
   }
 
-  if (request.method === 'GET' && path === '/api/admin/journeys') {
+  if (action === 'list_journeys') {
     const limit = Math.min(200, Math.max(1, Math.floor(Number(url.searchParams.get('limit') || 50))));
     return addSecurityHeaders(jsonResponse(200, await handleJourneysList(db, limit)));
   }
 
-  const journeyMatch = path.match(/^\/api\/admin\/journeys\/([a-zA-Z0-9_-]{8,128})$/);
-  if (request.method === 'GET' && journeyMatch) {
-    const detail = await handleJourneyDetail(db, journeyMatch[1]);
+  if (action === 'get_journey') {
+    const detail = await handleJourneyDetail(db, recordId);
     if (!detail) return addSecurityHeaders(jsonResponse(404, { error: 'Journey session not found.' }));
     return addSecurityHeaders(jsonResponse(200, detail));
   }
 
-  if (request.method === 'GET' && path === '/api/admin/orders') {
+  if (action === 'list_orders') {
     const orders =
       (
         await db
@@ -782,36 +819,27 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
     );
   }
 
-  if (request.method === 'GET' && path === '/api/admin/integrations') {
+  if (action === 'list_dashboard_users') return reply({ status: 200, ...await listDashboardUsers(db, env) });
+  if (action === 'add_dashboard_user') return reply(await addDashboardUser(db, env, operator.email, body, { fetcher, now }));
+  if (action === 'list_mcp_tokens') return reply({ status: 200, ...await listMcpGrants(db, now) });
+  if (action === 'request_mcp_token') return reply(await createMcpGrant(db, operator.email, body, now, mcpScopes));
+  if (action === 'revoke_mcp_token') return reply(await revokeMcpGrant(db, recordId, operator.email, now));
+
+  if (action === 'get_integrations') {
     return addSecurityHeaders(jsonResponse(200, await handleIntegrationsList(db)));
   }
 
-  // Mutating admin endpoints require JSON body.
-  if (request.method !== 'POST' && request.method !== 'PUT' && request.method !== 'PATCH') {
-    return addSecurityHeaders(jsonResponse(405, { error: 'Method not allowed' }));
-  }
-
-  let body = {};
-  if (request.headers.get('content-type')?.includes('application/json')) {
-    try {
-      body = await readBoundedJson(request, 65536);
-    } catch (err) {
-      return addSecurityHeaders(jsonResponse(err.code === 'large' ? 413 : 400, { error: 'Invalid JSON payload' }));
-    }
-  }
-
   // Managed Campaigns: create, update, retroactive backfill, Tier 3 publish (Meta/Google Ads), remote pause/resume.
-  if (request.method === 'POST' && path === '/api/admin/managed-campaigns') {
+  if (action === 'create_managed_campaign') {
     const res = await createManagedCampaign(db, env, operator.email, body, now);
     return addSecurityHeaders(jsonResponse(res.status, res));
   }
-  if ((request.method === 'PATCH' || request.method === 'PUT' || request.method === 'POST') && mcDetailMatch) {
-    const res = await updateManagedCampaign(db, env, operator.email, mcDetailMatch[1], body, now);
+  if (action === 'update_managed_campaign') {
+    const res = await updateManagedCampaign(db, env, operator.email, recordId, body, now);
     return addSecurityHeaders(jsonResponse(res.status, res));
   }
-  const mcBackfillMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})\/backfill$/);
-  if (request.method === 'POST' && mcBackfillMatch) {
-    const res = await backfillManagedCampaign(db, env, operator.email, mcBackfillMatch[1], {
+  if (action === 'preview_campaign_backfill' || action === 'apply_campaign_backfill') {
+    const res = await backfillManagedCampaign(db, env, operator.email, recordId, {
       preview: body.preview !== false,
       startDate: body.start_date || null,
       endDate: body.end_date || null,
@@ -819,25 +847,24 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
     });
     return addSecurityHeaders(jsonResponse(res.status, res));
   }
-  const mcPublishMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})\/publish$/);
-  if (request.method === 'POST' && mcPublishMatch) {
+  if (action === 'preview_campaign_publish' || action === 'publish_campaign') {
     const res = await publishCampaignToPlatform(db, env, {
-      campaignId: mcPublishMatch[1],
+      campaignId: recordId,
       platform: body.platform,
       input: body,
       actorEmail: operator.email,
       transactionId: body.transaction_id || '',
       dryRun: body.dry_run === true,
+      recordPreview: !mcpScopes,
       fetcher,
       now
     });
     return addSecurityHeaders(jsonResponse(res.status, res));
   }
-  const mcChanStatusMatch = path.match(/^\/api\/admin\/managed-campaigns\/([a-zA-Z0-9_-]{8,128})\/channels\/([a-zA-Z0-9_-]{8,128})\/status$/);
-  if (request.method === 'POST' && mcChanStatusMatch) {
+  if (action === 'set_remote_ad_status') {
     const res = await updateRemoteChannelStatus(db, env, {
-      campaignId: mcChanStatusMatch[1],
-      channelId: mcChanStatusMatch[2],
+      campaignId: recordId,
+      channelId: channelId,
       action: body.action,
       actorEmail: operator.email,
       fetcher,
@@ -847,14 +874,20 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // POST /api/admin/integrations/:provider
-  const intMatch = path.match(/^\/api\/admin\/integrations\/([a-z0-9_]+)$/);
-  if (intMatch) {
-    const res = await handleIntegrationUpdate(db, env, intMatch[1], operator.email, body, now);
+  if (action === 'update_integration') {
+    if (recordId === 'delivr' && mcpScopes && !mcpScopes.includes('delivr:configure')) {
+      const changesSpending = body.mode === 'purchase_enabled' ||
+        ['purchase_enabled', 'budget_cap_cents', 'default_payer'].some((key) => Object.hasOwn(body, key));
+      if (changesSpending || (body.mode !== 'off' && (await getDelivrState(db)).budget.purchase_enabled)) {
+        return missing('delivr:configure');
+      }
+    }
+    const res = await handleIntegrationUpdate(db, env, recordId, operator.email, body, now);
     return addSecurityHeaders(jsonResponse(res.status, res));
   }
 
   // POST /api/admin/delivr/purchase
-  if (path === '/api/admin/delivr/purchase') {
+  if (action === 'purchase_delivr_profiles') {
     const res = await executeDelivrPurchase(db, env, {
       operatorEmail: operator.email,
       sessionIds: body.session_ids,
@@ -867,7 +900,7 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // POST /api/admin/recovery
-  if (path === '/api/admin/recovery') {
+  if (action === 'log_recovery_attempt') {
     const channel = ['email', 'phone', 'sms'].includes(body.channel) ? body.channel : '';
     if (!channel) return addSecurityHeaders(jsonResponse(400, { error: 'Channel must be email, phone, or sms.' }));
     if (!body.inquiry_id && !body.draft_id) {
@@ -894,7 +927,7 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // POST /api/admin/orders — link inquiry (+ optional recovery attempt) to an order.
-  if (path === '/api/admin/orders') {
+  if (action === 'link_order') {
     const smState = await getShopmonkeyState(db);
     if (smState.mode === 'off') {
       return addSecurityHeaders(jsonResponse(403, { error: 'Order linking is disabled while Shopmonkey mode is off. Switch to manual or connected mode first.' }));
@@ -915,14 +948,13 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // POST /api/admin/orders/:id/transactions — record manual payment or refund.
-  const txMatch = path.match(/^\/api\/admin\/orders\/([a-zA-Z0-9_-]{8,128})\/transactions$/);
-  if (txMatch) {
+  if (action === 'record_order_transaction') {
     const smState = await getShopmonkeyState(db);
     if (smState.mode === 'off') {
       return addSecurityHeaders(jsonResponse(403, { error: 'Revenue recording is disabled while Shopmonkey mode is off.' }));
     }
     const res = await recordOrReconcileTransaction(db, {
-      orderId: txMatch[1],
+      orderId: recordId,
       kind: body.kind,
       amountCents: body.amount_cents,
       currency: body.currency || 'USD',
@@ -939,7 +971,7 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // POST /api/admin/sync/retry — retry failed outbound jobs, run ad sync, or run Shopmonkey backfill.
-  if (path === '/api/admin/sync/retry') {
+  if (action === 'retry_integration_sync') {
     if (body.job_id) {
       await db
         .prepare(`UPDATE outbound_jobs SET status = 'pending', next_attempt_at = ?, updated_at = ? WHERE id = ? AND status IN ('failed','retry')`)
@@ -953,7 +985,8 @@ export async function handleAdminApi(request, env, operator, { fetcher = fetch, 
   }
 
   // POST /api/admin/rollups/run — trigger batch rollups and/or retention+archive sweep.
-  if (path === '/api/admin/rollups/run') {
+  if (action === 'run_rollups') {
+    if (body.include_retention && mcpScopes && !mcpScopes.includes('operations:retention')) return missing('operations:retention');
     const rollups = await runAnalyticsRollups(db, { now });
     const retention = body.include_retention ? await runRetentionAndArchive(db, env, { now }) : null;
     return addSecurityHeaders(jsonResponse(200, { ok: true, rollups, retention }));

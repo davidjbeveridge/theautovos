@@ -83,3 +83,8 @@ The Worker, D1 schema (`migrations/0001_analytics_intelligence.sql`), restricted
 | Google Ads | Unconnected / unverified | Connect Customer ID, conversion action IDs, Developer Token, and OAuth token in `/admin/` Integrations console. |
 | Delivr | Launch OFF (`$0` spend) / unverified | Connect MakeLark or Caleb project in `/admin/` for `capture_only` on future eligible verified visits; purchasing requires separate activation, budget cap, and payer selection. |
 | Shopmonkey | Launch OFF / unverified | Select `manual` for manual order linking/payments or `connected` with API token + webhook signing secret pointing to `https://theautovos.com/api/webhooks/shopmonkey`. |
+
+
+## Dashboard connections
+
+User setup lives under **Dashboard → Connections**. Apply D1 migrations before releasing the Worker. For live invitations, set `CF_ACCESS_POLICY_TOKEN` as a Worker secret with Access application policy write permission in the Auto Vos Cloudflare account. The Worker targets the configured dashboard application and adds an exact-email policy. Verify the configured application's existing One-time PIN and route bindings after release.
