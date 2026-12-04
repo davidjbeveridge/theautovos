@@ -19,6 +19,7 @@ dist-production/
 .env*
 !server/
 !server/*.mjs
+!server/assets/chatgpt-permissions.webp
 !assets/gallery/
 !assets/gallery/*.jpg
 !assets/migrated/

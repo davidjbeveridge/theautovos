@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import worker from '../server/worker.mjs';
+import { chatgptPermissionsPath } from '../server/admin-connections.mjs';
 import { dashboardActions, matchDashboardAction } from '../server/admin-routes.mjs';
 import { presets } from '../server/admin-scopes.mjs';
 import { createTestD1 } from './helpers/d1-sqlite-shim.mjs';
@@ -39,8 +41,34 @@ function setup(t, fetcher = () => { throw new Error('Unexpected provider request
     assert.equal(response.status, 201);
     return response.json();
   };
-  return { admin, db, issue, rpc, send, tool };
+  return { admin, db, env, issue, rpc, send, tool };
 }
+
+test('the dashboard ChatGPT guide serves its screenshot only after Access sign-in', async (t) => {
+  const { env, send } = setup(t);
+  const bytes = await readFile(new URL('../server/assets/chatgpt-permissions.webp', import.meta.url));
+  let assetRequests = 0;
+  env.ASSETS = { fetch: async (request) => {
+    assetRequests++;
+    assert.equal(new URL(request.url).pathname, chatgptPermissionsPath);
+    return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'content-type': 'image/webp' } });
+  }};
+  assert.equal((await send(chatgptPermissionsPath)).status, 401);
+  assert.equal(assetRequests, 0);
+  const headers = { 'cf-access-jwt-assertion': caleb };
+  const page = await send('/admin/', { headers });
+  const html = await page.text();
+  assert.ok(html.includes('ChatGPT on the web') && html.includes('ChatGPT desktop app'));
+  assert.ok(html.includes('src="' + chatgptPermissionsPath + '"'));
+  const screenshot = await send(chatgptPermissionsPath, { headers });
+  assert.equal(screenshot.status, 200);
+  assert.equal(screenshot.headers.get('content-type'), 'image/webp');
+  assert.equal(screenshot.headers.get('cache-control'), 'private, no-store');
+  assert.deepEqual(Buffer.from(await screenshot.arrayBuffer()), bytes);
+  const head = await send(chatgptPermissionsPath, { method: 'HEAD', headers });
+  assert.equal(head.status, 200);
+  assert.equal(await head.text(), '');
+});
 
 test('MCP uses a shared action registry and filters authenticated discovery and data', async (t) => {
   const { admin, db, issue, rpc, send, tool } = setup(t);

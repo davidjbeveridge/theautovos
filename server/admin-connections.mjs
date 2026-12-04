@@ -1,3 +1,5 @@
+export const chatgptPermissionsPath = '/admin/chatgpt-permissions.webp';
+
 export const connectionsPanel = `
 <section id="panel-connections" role="tabpanel" aria-labelledby="tab-connections" class="adm-panel" hidden>
   <div class="adm-card-glass">
@@ -8,8 +10,35 @@ export const connectionsPanel = `
         <button type="button" id="mcp-copy-endpoint" class="adm-btn">Copy MCP URL</button>
         <button type="button" id="mcp-copy-prompt" class="adm-btn">Copy agent setup prompt</button>
       </div>
+      <section class="adm-chatgpt-guide" aria-labelledby="chatgpt-guide-heading">
+        <h3 id="chatgpt-guide-heading">Connect ChatGPT</h3>
+        <details>
+          <summary>ChatGPT on the web</summary>
+          <ol>
+            <li>Open <a href="https://chatgpt.com/plugins">Plugins</a>, select <strong>+</strong>, then <strong>Add custom MCP server</strong>. Name it <strong>Auto Vos</strong>.</li>
+            <li>Use <strong>Copy MCP URL</strong> above, paste it into the server URL field and choose <strong>OAuth</strong>. Review the connection prompt and select <strong>Create as a plugin</strong>.</li>
+            <li>Install and connect the plugin. Sign in to Auto Vos, choose <strong>Analytics read-only</strong>, then select <strong>Connect</strong>. In a new chat, type <strong>@Auto Vos</strong> and select the plugin.</li>
+          </ol>
+          <p>If <strong>Add custom MCP server</strong> is missing, check your <a href="https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt">ChatGPT plan and workspace permissions</a>.</p>
+        </details>
+        <details>
+          <summary>ChatGPT desktop app</summary>
+          <ol>
+            <li>Open <strong>Settings → MCP servers → Add server</strong>. Name it <strong>Auto Vos</strong> and choose <strong>Streamable HTTP</strong>.</li>
+            <li>Paste the URL from <strong>Copy MCP URL</strong>, save, then select <strong>Restart</strong>.</li>
+            <li>Select <strong>Authenticate</strong>, sign in to Auto Vos and connect with <strong>Analytics read-only</strong>. In a new Codex chat, type <strong>/mcp</strong> to check the connection.</li>
+          </ol>
+        </details>
+        <details>
+          <summary>See the Auto Vos connection screen</summary>
+          <figure class="adm-chatgpt-screenshot">
+            <img src="${chatgptPermissionsPath}" width="512" height="186" loading="lazy" alt="Auto Vos permission screen. Analytics read-only is selected, with Cancel and Connect buttons below.">
+            <figcaption class="adm-muted">Choose Analytics read-only to start.</figcaption>
+          </figure>
+        </details>
+        <p>Try asking, “How many visits and inquiries did we get this week?”</p>
+      </section>
       <dl class="adm-client-steps">
-        <dt>ChatGPT web</dt><dd>Plugins → Add custom MCP server → paste the URL → choose OAuth → connect.</dd>
         <dt>Claude</dt><dd>Customize → Connectors → Add custom connector → paste the URL → connect.</dd>
         <dt>Codex</dt><dd><button id="mcp-copy-codex" type="button" class="adm-btn">Copy Codex command</button></dd>
         <dt>Gemini web</dt><dd>Settings → Connected Apps → Add a custom app → paste the URL → connect.</dd>
@@ -74,6 +103,14 @@ export const connectionsCss = `
 .adm-connections { display: grid; gap: .65rem; }
 .adm-connections p { margin: 0; }
 .adm-connection-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
+.adm-chatgpt-guide { display: grid; gap: .55rem; max-width: 65ch; }
+.adm-chatgpt-guide h3 { margin: 0; font-size: 1em; }
+.adm-chatgpt-guide summary { font-weight: 650; }
+.adm-chatgpt-guide ol { margin: .45rem 0; padding-inline-start: 1.35rem; }
+.adm-chatgpt-guide li + li { margin-top: .3rem; }
+.adm-chatgpt-screenshot { margin: .55rem 0 0; }
+.adm-chatgpt-screenshot img { display: block; max-width: 100%; height: auto; }
+.adm-chatgpt-screenshot figcaption { margin-top: .35rem; }
 .adm-client-steps { display: grid; grid-template-columns: minmax(6rem,max-content) 1fr; gap: .5rem 1rem; margin: .3rem 0; }
 .adm-client-steps dt { font-weight: 650; }
 .adm-client-steps dd { margin: 0; overflow-wrap: anywhere; }
