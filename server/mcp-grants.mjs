@@ -71,32 +71,48 @@ export async function authenticateMcp(request, env, now) {
   if (!secret || !env.DB) return null;
   const grant = await env.DB.prepare(
     `SELECT id, owner_email, scopes_json FROM mcp_grants
-     WHERE access_hash = ? AND revoked_at IS NULL AND (access_expires_at IS NULL OR access_expires_at > ?)`
+     WHERE revoked_at IS NULL AND ((access_hash = ?1 AND (access_expires_at IS NULL OR access_expires_at > ?2))
+       OR id = (SELECT grant_id FROM mcp_oauth_access_tokens WHERE access_hash = ?1 AND expires_at > ?2))`
   ).bind(await secretHash(secret), now).first();
   if (!grant) return null;
   const operator = await resolveDashboardOperator(grant.owner_email, env);
   return operator ? { operator, scopes: selectedScopes(JSON.parse(grant.scopes_json)) || [] } : null;
 }
 
-export async function mintOauthGrant(db, { email, label, clientId, permissions, now, codeHash, refreshHash }) {
+export async function mintOauthGrant(db, { email, label, clientId, permissions, now, codeHash, refreshHash, persistentRefresh }) {
   const accessToken = newToken();
-  const refreshToken = 'avr_' + randomSecret();
+  const refreshToken = persistentRefresh || 'avr_' + randomSecret();
   const accessHash = await secretHash(accessToken);
   const nextRefreshHash = await secretHash(refreshToken);
   const accessExpires = later(now, 3600);
   const refreshExpires = later(now, 90 * 86400);
   const permissionJson = JSON.stringify(permissions);
 
-  // Atomically consume a code or rotate a refresh token. SQL conditions prevent concurrent replay.
-  const result = codeHash ? await db.batch([
-    db.prepare(`INSERT INTO mcp_grants (id, owner_email, label, scopes_json, kind, client_id,
-      access_hash, refresh_hash, access_expires_at, refresh_expires_at, created_at)
-      SELECT ?, ?, ?, ?, 'oauth', ?, ?, ?, ?, ?, ? FROM mcp_oauth_codes WHERE code_hash = ? AND expires_at > ?`)
-      .bind(crypto.randomUUID(), email, label, permissionJson, clientId, accessHash, nextRefreshHash, accessExpires, refreshExpires, now, codeHash, now),
-    db.prepare('DELETE FROM mcp_oauth_codes WHERE code_hash = ?').bind(codeHash)
-  ]) : [await db.prepare(`UPDATE mcp_grants SET access_hash = ?, refresh_hash = ?, access_expires_at = ?
-    WHERE refresh_hash = ? AND client_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?`)
-    .bind(accessHash, nextRefreshHash, accessExpires, refreshHash, clientId, now).run()];
+  let result;
+  if (codeHash) {
+    // Consume the authorization code and create the grant together.
+    result = await db.batch([
+      db.prepare(`INSERT INTO mcp_grants (id, owner_email, label, scopes_json, kind, client_id,
+        access_hash, refresh_hash, access_expires_at, refresh_expires_at, created_at)
+        SELECT ?, ?, ?, ?, 'oauth', ?, ?, ?, ?, ?, ? FROM mcp_oauth_codes WHERE code_hash = ? AND expires_at > ?`)
+        .bind(crypto.randomUUID(), email, label, permissionJson, clientId, accessHash, nextRefreshHash, accessExpires, refreshExpires, now, codeHash, now),
+      db.prepare('DELETE FROM mcp_oauth_codes WHERE code_hash = ?').bind(codeHash)
+    ]);
+  } else if (persistentRefresh) {
+    // Concurrent Gemini refreshes may each receive a short-lived access token for this one grant.
+    result = await db.batch([
+      db.prepare(`INSERT INTO mcp_oauth_access_tokens (access_hash, grant_id, expires_at)
+        SELECT ?, id, ? FROM mcp_grants WHERE refresh_hash = ? AND client_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?`)
+        .bind(accessHash, accessExpires, refreshHash, clientId, now),
+      db.prepare(`UPDATE mcp_grants SET refresh_expires_at = ?
+        WHERE refresh_hash = ? AND client_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?`)
+        .bind(refreshExpires, refreshHash, clientId, now)
+    ]);
+  } else {
+    result = [await db.prepare(`UPDATE mcp_grants SET access_hash = ?, refresh_hash = ?, access_expires_at = ?
+      WHERE refresh_hash = ? AND client_id = ? AND revoked_at IS NULL AND refresh_expires_at > ?`)
+      .bind(accessHash, nextRefreshHash, accessExpires, refreshHash, clientId, now).run()];
+  }
   return result[0].meta.changes === 1
     ? { access_token: accessToken, token_type: 'Bearer', expires_in: 3600, refresh_token: refreshToken, scope: 'dashboard' }
     : null;

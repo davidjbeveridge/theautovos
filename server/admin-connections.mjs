@@ -3,7 +3,7 @@ export const connectionsPanel = `
   <div class="adm-card-glass">
     <div class="adm-card-bar"><h2 class="adm-card-title">Connect an agent</h2></div>
     <div class="adm-card-body adm-connections">
-      <p>Use your Auto Vos sign-in to connect ChatGPT or Claude. Clients with bearer-token support can use a token from this page.</p>
+      <p>Use your Auto Vos sign-in to connect ChatGPT, Claude or Gemini. Clients with bearer-token support can use a token from this page.</p>
       <div class="adm-connection-actions">
         <button type="button" id="mcp-copy-endpoint" class="adm-btn">Copy MCP URL</button>
         <button type="button" id="mcp-copy-prompt" class="adm-btn">Copy agent setup prompt</button>
@@ -12,6 +12,7 @@ export const connectionsPanel = `
         <dt>ChatGPT web</dt><dd>Plugins → Add custom MCP server → paste the URL → choose OAuth → connect.</dd>
         <dt>Claude</dt><dd>Customize → Connectors → Add custom connector → paste the URL → connect.</dd>
         <dt>Codex</dt><dd><button id="mcp-copy-codex" type="button" class="adm-btn">Copy Codex command</button></dd>
+        <dt>Gemini web</dt><dd>Settings → Connected Apps → Add a custom app → paste the URL → connect.</dd>
         <dt>Gemini CLI</dt><dd><button id="mcp-copy-gemini" type="button" class="adm-btn">Copy Gemini CLI commands</button></dd>
       </dl>
       <p id="mcp-setup-status" role="status" hidden></p>

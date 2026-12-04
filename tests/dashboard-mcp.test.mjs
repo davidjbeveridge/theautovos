@@ -139,59 +139,75 @@ test('access invitations only activate the requested email after Cloudflare conf
   assert.equal(calls.length, 4);
 });
 
-test('OAuth authenticates through Access, binds redirect and PKCE, and atomically rotates grants', async (t) => {
-  const { admin, db, rpc, send } = setup(t);
-  const metadata = await (await send('/.well-known/oauth-authorization-server')).json();
-  const path = (key) => new URL(metadata[key]).pathname;
-  const redirect = 'https://chatgpt.com/connector/oauth/test-connection';
-  const register = (redirect_uri) => send(path('registration_endpoint'), {
-    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
-      redirect_uris: [redirect_uri], token_endpoint_auth_method: 'none'
-    })
+for (const clientType of ['ChatGPT', 'Gemini']) {
+  test(clientType + ' OAuth requires Access, exact callbacks and PKCE', async (t) => {
+    const { admin, db, rpc, send } = setup(t);
+    const metadata = await (await send('/.well-known/oauth-authorization-server')).json();
+    const path = (key) => new URL(metadata[key]).pathname;
+    const gemini = clientType === 'Gemini';
+    const redirect = gemini ? 'https://oauth-redirect.googleusercontent.com/r/auto-vos' : 'https://chatgpt.com/connector/oauth/test-connection';
+    const register = (redirect_uri) => send(path('registration_endpoint'), {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({
+        redirect_uris: gemini && redirect_uri === redirect ? [redirect_uri, ...['test', 'sandbox'].flatMap((stage) =>
+          ['r', 'a'].map((mode) => 'https://oauth-redirect-' + stage + '.googleusercontent.com/' + mode + '/auto-vos')),
+          'https://oauth-redirect.googleusercontent.com/a/auto-vos'] : [redirect_uri],
+        token_endpoint_auth_method: gemini ? 'client_secret_post' : 'none'
+      })
+    });
+    assert.equal((await register('https://chatgpt.com.example.test/connector/oauth/test')).status, 400);
+    const client = await (await register(redirect)).json();
+    const verifier = 't'.repeat(64);
+    const challenge = Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(verifier))).toString('base64url');
+    const fields = {
+      client_id: client.client_id, response_type: 'code', redirect_uri: redirect, code_challenge: challenge,
+      code_challenge_method: 'S256', state: 'state-fixture', resource: origin + '/mcp', scope: 'dashboard'
+    };
+    const authorization = path('authorization_endpoint');
+    const authGet = authorization + '?' + new URLSearchParams(fields);
+    assert.equal((await send(authGet)).status, 401);
+    const accessHeaders = { 'cf-access-jwt-assertion': caleb };
+    const page = await send(authGet, { headers: accessHeaders });
+    assert.equal(page.status, 200);
+    assert.ok((await page.text()).includes('Connect ' + clientType + ' to Auto Vos'));
+    const authPost = (requestOrigin, overrides = {}) => send(authorization, {
+      method: 'POST', headers: { ...accessHeaders, origin: requestOrigin, 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ ...fields, decision: 'allow', preset: 'read_only', ...overrides })
+    });
+    assert.equal((await authPost('https://example.test')).status, 403);
+    assert.equal((await authPost(origin, { redirect_uri: redirect + '-wrong' })).status, 400);
+    const response = await authPost(origin);
+    assert.equal(response.status, 303);
+    const callback = new URL(response.headers.get('location'));
+    assert.equal(callback.searchParams.get('state'), fields.state);
+    assert.equal(callback.searchParams.get('iss'), origin);
+    const exchange = (params) => send(path('token_endpoint'), {
+      method: 'POST', body: new URLSearchParams({ client_id: client.client_id, resource: origin + '/mcp',
+        ...(gemini ? { client_secret: client.client_secret } : {}), ...params })
+    });
+    const codeFields = { grant_type: 'authorization_code', code: callback.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirect };
+    assert.equal((await exchange({ ...codeFields, code_verifier: 'b'.repeat(64) })).status, 400);
+    assert.equal((await exchange({ ...codeFields, resource: origin + '/wrong' })).status, 400);
+    if (gemini) assert.equal((await exchange({ ...codeFields, client_secret: 'invalid' })).status, 400);
+    const [first, second] = await Promise.all([exchange(codeFields), exchange(codeFields)]);
+    assert.deepEqual([first.status, second.status].sort(), [200, 400]);
+    const issued = await (first.ok ? first : second).json();
+    assert.equal((await rpc(issued.access_token, 'tools/list')).status, 200);
+    const next = await exchange({ grant_type: 'refresh_token', refresh_token: issued.refresh_token });
+    assert.equal(next.status, 200);
+    const rotated = await next.json();
+    assert.equal((await rpc(issued.access_token, 'tools/list')).status, gemini ? 200 : 401);
+    assert.equal((await rpc(rotated.access_token, 'tools/list')).status, 200);
+    if (gemini) {
+      assert.equal(rotated.refresh_token, issued.refresh_token);
+      const another = await (await exchange({ grant_type: 'refresh_token', refresh_token: issued.refresh_token })).json();
+      assert.equal((await rpc(another.access_token, 'tools/list')).status, 200);
+      assert.equal((await rpc(rotated.access_token, 'tools/list')).status, 200);
+    } else {
+      assert.equal((await exchange({ grant_type: 'refresh_token', refresh_token: issued.refresh_token })).status, 400);
+    }
+    const id = db.sqlite.prepare("SELECT id FROM mcp_grants WHERE kind = 'oauth'").get().id;
+    assert.equal((await admin('mcp-tokens/' + id + '/revoke', {})).status, 200);
+    assert.equal((await rpc(rotated.access_token, 'tools/list')).status, 401);
+    assert.equal((await exchange({ grant_type: 'refresh_token', refresh_token: rotated.refresh_token })).status, 400);
   });
-  assert.equal((await register('https://chatgpt.com.example.test/connector/oauth/test')).status, 400);
-  const client = await (await register(redirect)).json();
-  const verifier = 't'.repeat(64);
-  const challenge = Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(verifier))).toString('base64url');
-  const fields = {
-    client_id: client.client_id, response_type: 'code', redirect_uri: redirect, code_challenge: challenge,
-    code_challenge_method: 'S256', state: 'state-fixture', resource: origin + '/mcp', scope: 'dashboard'
-  };
-  const authorization = path('authorization_endpoint');
-  const authGet = authorization + '?' + new URLSearchParams(fields);
-  assert.equal((await send(authGet)).status, 401);
-  const accessHeaders = { 'cf-access-jwt-assertion': caleb };
-  const page = await send(authGet, { headers: accessHeaders });
-  assert.equal(page.status, 200);
-  assert.match(await page.text(), /Connect ChatGPT to Auto Vos/);
-  const authPost = (requestOrigin, overrides = {}) => send(authorization, {
-    method: 'POST', headers: { ...accessHeaders, origin: requestOrigin, 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ ...fields, decision: 'allow', preset: 'read_only', ...overrides })
-  });
-  assert.equal((await authPost('https://example.test')).status, 403);
-  assert.equal((await authPost(origin, { redirect_uri: redirect + '-wrong' })).status, 400);
-  const response = await authPost(origin);
-  assert.equal(response.status, 303);
-  const callback = new URL(response.headers.get('location'));
-  assert.equal(callback.searchParams.get('state'), fields.state);
-  const exchange = (params) => send(path('token_endpoint'), {
-    method: 'POST', body: new URLSearchParams({ client_id: client.client_id, resource: origin + '/mcp', ...params })
-  });
-  const codeFields = { grant_type: 'authorization_code', code: callback.searchParams.get('code'), code_verifier: verifier, redirect_uri: redirect };
-  assert.equal((await exchange({ ...codeFields, code_verifier: 'b'.repeat(64) })).status, 400);
-  assert.equal((await exchange({ ...codeFields, resource: origin + '/wrong' })).status, 400);
-  const [first, second] = await Promise.all([exchange(codeFields), exchange(codeFields)]);
-  assert.deepEqual([first.status, second.status].sort(), [200, 400]);
-  const issued = await (first.ok ? first : second).json();
-  assert.equal((await rpc(issued.access_token, 'tools/list')).status, 200);
-  const next = await exchange({ grant_type: 'refresh_token', refresh_token: issued.refresh_token });
-  assert.equal(next.status, 200);
-  const rotated = await next.json();
-  assert.equal((await rpc(issued.access_token, 'tools/list')).status, 401);
-  assert.equal((await rpc(rotated.access_token, 'tools/list')).status, 200);
-  assert.equal((await exchange({ grant_type: 'refresh_token', refresh_token: issued.refresh_token })).status, 400);
-  const id = db.sqlite.prepare("SELECT id FROM mcp_grants WHERE kind = 'oauth'").get().id;
-  assert.equal((await admin('mcp-tokens/' + id + '/revoke', {})).status, 200);
-  assert.equal((await rpc(rotated.access_token, 'tools/list')).status, 401);
-  assert.equal((await exchange({ grant_type: 'refresh_token', refresh_token: rotated.refresh_token })).status, 400);
-});
+}
