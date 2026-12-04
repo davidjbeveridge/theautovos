@@ -24,7 +24,7 @@ export const connectionsPanel = `
         <details>
           <summary>ChatGPT desktop app</summary>
           <ol>
-            <li>Open <strong>Settings → MCP servers → Add server</strong>. Name it <strong>Auto Vos</strong> and choose <strong>Streamable HTTP</strong>.</li>
+            <li>Open <strong>Settings → MCP servers → Add server</strong>. Name it <strong>auto-vos</strong> and choose <strong>Streamable HTTP</strong>.</li>
             <li>Paste the URL from <strong>Copy MCP URL</strong>, save, then select <strong>Restart</strong>.</li>
             <li>Select <strong>Authenticate</strong>, sign in to Auto Vos and connect with <strong>Analytics read-only</strong>. In a new Codex chat, type <strong>/mcp</strong> to check the connection.</li>
           </ol>
