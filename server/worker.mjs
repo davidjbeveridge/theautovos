@@ -1,6 +1,7 @@
 import { authenticateAdminRequest } from './access.mjs';
 import { syncAllAdCampaigns } from './ad-sync.mjs';
 import { handleAdminApi } from './admin.mjs';
+import { chatgptPermissionsPath } from './admin-connections.mjs';
 import { handleAdminAsset } from './admin-ui.mjs';
 import { handleCollect, recordEdgeDocumentRequest } from './collect.mjs';
 import { jsonResponse, nowIso } from './db.mjs';
@@ -46,6 +47,13 @@ export default {
       });
       if (!auth.ok) {
         return jsonResponse(auth.status, { error: auth.error }, { 'x-robots-tag': 'noindex, nofollow' });
+      }
+      if (url.pathname === chatgptPermissionsPath && ['GET', 'HEAD'].includes(request.method)) {
+        const asset = await env.ASSETS.fetch(request);
+        const response = new Response(asset.body, asset);
+        response.headers.set('cache-control', 'private, no-store');
+        response.headers.set('x-robots-tag', 'noindex, nofollow, noarchive, nosnippet');
+        return response;
       }
       if (url.pathname === authorizePath) return authorizeMcp(request, env, auth.operator, { now });
       if (url.pathname.startsWith('/api/admin/')) {
