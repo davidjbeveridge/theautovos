@@ -82,8 +82,13 @@ The Worker, D1 schema (`migrations/0001_analytics_intelligence.sql`), restricted
 | Meta Ads & CAPI | Unconnected / unverified | Connect Pixel ID, Ad Account ID, and System User token in `/admin/` Integrations console. |
 | Google Ads | Unconnected / unverified | Connect Customer ID, conversion action IDs, Developer Token, and OAuth token in `/admin/` Integrations console. |
 | Delivr | Launch OFF (`$0` spend) / unverified | Connect MakeLark or Caleb project in `/admin/` for `capture_only` on future eligible verified visits; purchasing requires separate activation, budget cap, and payer selection. |
-| Shopmonkey | Launch OFF / unverified | Select `manual` for manual order linking/payments or `connected` with API token + webhook signing secret pointing to `https://theautovos.com/api/webhooks/shopmonkey`. |
+| Shopmonkey revenue | Webhook or manual | Select `connected` with a signing secret for `https://theautovos.com/api/webhooks/shopmonkey`. The revenue API token is optional and enables historical backfill. |
 
+### Website leads in Shopmonkey
+
+Apply `0003_shopmonkey_lead_outbox.sql` before enabling intake. Set `SHOPMONKEY_LEADS_LOCATION_ID` and `SHOPMONKEY_LEADS_WORKFLOW_STATUS_ID` to the verified Auto Vos location and **Leads** column. Store the dedicated write key as the Worker secret `SHOPMONKEY_LEAD_API_TOKEN`.
+
+The Worker keeps the existing inquiry email and separately queues an estimate after accepting the form. It puts the contact and request details on the estimate, then records its Shopmonkey ID against the original inquiry so later payments inherit its attribution. An uncertain create is reconciled using the inquiry reference. If Shopmonkey still cannot confirm the estimate, review the failed delivery in the dashboard before creating it manually.
 
 ## Dashboard connections
 

@@ -8,7 +8,7 @@ import { createHmac } from 'node:crypto';
 import worker from '../server/worker.mjs';
 import { drainOutboundJobs } from '../server/outbound.mjs';
 import { encryptSecrets } from '../server/secrets.mjs';
-import { signShopmonkeyPayload, syncShopmonkeyBackfill } from '../server/shopmonkey.mjs';
+import { processShopmonkeyRecord, signShopmonkeyPayload, syncShopmonkeyBackfill } from '../server/shopmonkey.mjs';
 import { createTestD1, createTestR2 } from './helpers/d1-sqlite-shim.mjs';
 
 const ORIGIN = 'https://theautovos.com';
@@ -283,6 +283,85 @@ test('Shopmonkey v3 signed deliveries and API backfill reconcile charges and ref
   assert.equal((await db.prepare(
     "SELECT json_extract(config_json, '$.backfill_cursor') AS cursor FROM integration_config WHERE provider='shopmonkey'"
   ).first()).cursor, now);
+  db.close();
+});
+
+test('Website inquiries queue a Shopmonkey estimate and reconcile an uncertain create without duplication', async () => {
+  const { db, env, calls, fetcher } = createFixtureHarness();
+  const now = '2026-12-04T15:00:00Z';
+  const input = {
+    transaction_id: 'shopmonkey-website-inquiry', service: 'ppf', vehicle: '2025 Example Sedan',
+    name: 'Fixture Driver', reply: 'email', email: 'driver@example.com', message: 'Full front PPF',
+    consent: true, token: 'valid-inquiry-token', source: { utm_source: 'google', utm_campaign: 'intake' }
+  };
+  async function submit(body) {
+    const response = await worker.fetch(new Request(ORIGIN + '/api/inquiry', {
+      method: 'POST',
+      headers: { origin: ORIGIN, 'content-type': 'application/json', 'cf-connecting-ip': '192.0.2.10' },
+      body: JSON.stringify(body)
+    }), env, null, { fetcher, now });
+    assert.equal(response.status, 200);
+    return response.json();
+  }
+  await submit({ ...input, transaction_id: 'before-intake-configuration' });
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM outbound_jobs WHERE job_type='shopmonkey_lead'").first()).n, 0);
+  Object.assign(env, {
+    SHOPMONKEY_LEAD_API_TOKEN: 'fixture-writer',
+    SHOPMONKEY_LEADS_LOCATION_ID: 'auto-vos-location',
+    SHOPMONKEY_LEADS_WORKFLOW_STATUS_ID: 'leads-column'
+  });
+  const inquiry = await submit(input);
+  assert.deepEqual(await submit(input), inquiry);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM outbound_jobs WHERE job_type='shopmonkey_lead'").first()).n, 1);
+
+  let remoteOrder;
+  let creates = 0;
+  let lookups = 0;
+  const shopmonkey = async (request, options) => {
+    const url = new URL(request);
+    assert.equal(url.origin, 'https://api.shopmonkey.cloud');
+    assert.equal(options.headers.authorization, 'Bearer fixture-writer');
+    if (options.method === 'POST') {
+      creates++;
+      const body = JSON.parse(options.body);
+      assert.equal(body.locationId, 'auto-vos-location');
+      assert.equal(body.workflowStatusId, 'leads-column');
+      assert.match(body.complaint, /driver@example\.com/);
+      assert.doesNotMatch(options.body, /utm_source|utm_campaign|phoneOptIn/);
+      remoteOrder = { ...body, id: 'shopmonkey-estimate-1' };
+      throw new Error('Connection closed after create');
+    }
+    lookups++;
+    assert.deepEqual(JSON.parse(url.searchParams.get('where')), {
+      name: `Website inquiry ${inquiry.id}`, locationId: 'auto-vos-location'
+    });
+    return Response.json({ success: true, data: [remoteOrder], meta: { hasMore: false } });
+  };
+
+  assert.equal((await drainOutboundJobs(db, env, { fetcher: shopmonkey, now })).retried, 1);
+  assert.equal(creates, 1);
+  assert.equal(calls.emails.length, 2);
+  assert.equal(await db.prepare('SELECT id FROM orders').first(), null);
+  assert.equal((await db.prepare("SELECT provider_receipt FROM outbound_jobs WHERE job_type='shopmonkey_lead'").first()).provider_receipt, 'create_requested');
+
+  const imported = await processShopmonkeyRecord(db, { external_order_id: remoteOrder.id }, { now });
+  assert.equal(imported.order.inquiry_id, null);
+
+  const next = '2026-12-04T15:05:00Z';
+  const workers = await Promise.all([
+    drainOutboundJobs(db, env, { fetcher: shopmonkey, now: next }),
+    drainOutboundJobs(db, env, { fetcher: shopmonkey, now: next })
+  ]);
+  assert.equal(workers.reduce((sum, result) => sum + result.succeeded, 0), 1);
+  assert.equal(creates, 1);
+  assert.equal(lookups, 1);
+  assert.deepEqual((await db.prepare('SELECT id, inquiry_id, external_order_id, attribution_json FROM orders').all()).results, [{
+    id: imported.order.id,
+    inquiry_id: inquiry.id,
+    external_order_id: remoteOrder.id,
+    attribution_json: await db.prepare('SELECT attribution_json FROM inquiries WHERE id=?').bind(inquiry.id).first('attribution_json')
+  }]);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM outbound_jobs WHERE job_type NOT IN ('email_notification','shopmonkey_lead')").first()).n, 0);
   db.close();
 });
 

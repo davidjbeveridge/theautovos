@@ -1,8 +1,9 @@
-// Independent retryable outbound job dispatcher (email notification, GA4 MP, Meta CAPI, Google Ads, Delivr purchase).
+// Independent retryable outbound job dispatcher for inquiry delivery, analytics, and Delivr.
 // Each vendor job runs and retries independently so one provider failure never blocks email or another vendor.
 
 import { addMsIso, getIntegrationConfig, nowIso, sha256NormalizedPii } from './db.mjs';
 import { resolveProviderSecrets } from './secrets.mjs';
+import { claimShopmonkeyLead, dispatchShopmonkeyLead } from './shopmonkey-leads.mjs';
 
 const BACKOFF_MS = [60_000, 300_000, 900_000, 3_600_000, 21_600_000, 43_200_000, 86_400_000];
 
@@ -305,12 +306,16 @@ export async function drainOutboundJobs(db, env, { fetcher = fetch, now = nowIso
   let failed = 0;
   let skipped = 0;
 
-  for (const job of rows) {
+  for (const candidate of rows) {
+    const job = candidate.job_type === 'shopmonkey_lead' ? await claimShopmonkeyLead(db, candidate, now) : candidate;
+    if (!job) continue;
     const payload = JSON.parse(job.payload_json || '{}');
     let result;
     try {
       if (job.job_type === 'email_notification') {
         result = await deliverInquiryEmail(payload, env, fetcher);
+      } else if (job.job_type === 'shopmonkey_lead') {
+        result = await dispatchShopmonkeyLead(db, env, job, payload, fetcher, now);
       } else if (job.job_type === 'ga4_mp') {
         result = await dispatchGa4Mp(db, env, job, payload, fetcher);
       } else if (job.job_type === 'meta_capi') {
