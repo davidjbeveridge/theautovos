@@ -23,14 +23,29 @@ function parseEmailList(raw, fallback) {
   );
 }
 
-export function resolveOperatorRole(email, env = {}) {
-  const normalized = String(email || '').trim().toLowerCase();
-  if (!normalized) return null;
+export function bootstrapOperators(env = {}) {
   const owners = parseEmailList(env.OWNER_EMAILS, 'theautovos@gmail.com');
   const admins = parseEmailList(env.ADMIN_EMAILS, 'admin@makelark.com');
-  if (admins.has(normalized)) return { email: normalized, role: 'admin', name: 'David' };
-  if (owners.has(normalized)) return { email: normalized, role: 'owner', name: 'Caleb' };
-  return null;
+  return [
+    ...[...admins].map((email) => ({ email, role: 'admin', name: email === 'admin@makelark.com' ? 'David' : email })),
+    ...[...owners].filter((email) => !admins.has(email))
+      .map((email) => ({ email, role: 'owner', name: email === 'theautovos@gmail.com' ? 'Caleb' : email }))
+  ];
+}
+
+export function resolveOperatorRole(email, env = {}) {
+  const normalized = String(email || '').trim().toLowerCase();
+  return bootstrapOperators(env).find((operator) => operator.email === normalized) || null;
+}
+
+export async function resolveDashboardOperator(email, env) {
+  const existing = resolveOperatorRole(email, env);
+  if (existing) return existing;
+  const normalized = String(email || '').trim().toLowerCase();
+  if (!normalized || !env.DB) return null;
+  const added = await env.DB.prepare('SELECT email FROM dashboard_users WHERE email = ? AND access_ready = 1')
+    .bind(normalized).first();
+  return added ? { email: added.email, role: 'admin', name: added.email } : null;
 }
 
 async function fetchJwks(teamDomain, fetcher = fetch, force = false) {
@@ -76,7 +91,7 @@ export async function verifyAccessJwt(token, env, { fetcher = fetch, jwksOverrid
   if (!audList.includes(aud)) return null;
 
   const expectedIss = `https://${String(teamDomain).replace(/^https?:\/\//, '').replace(/\/+$/, '')}`;
-  if (payload.iss && payload.iss.replace(/\/+$/, '') !== expectedIss) return null;
+  if (typeof payload.iss !== 'string' || payload.iss.replace(/\/+$/, '') !== expectedIss) return null;
   if (typeof payload.exp !== 'number' || payload.exp <= nowSeconds) return null;
   if (typeof payload.nbf === 'number' && payload.nbf > nowSeconds + 60) return null;
 
@@ -129,7 +144,7 @@ export async function authenticateAdminRequest(request, env, options = {}) {
   if (!claims || typeof claims.email !== 'string') {
     return { ok: false, status: 401, error: 'Invalid or expired Cloudflare Access session.' };
   }
-  const operator = resolveOperatorRole(claims.email, env);
+  const operator = await resolveDashboardOperator(claims.email, env).catch(() => null);
   if (!operator) {
     return { ok: false, status: 403, error: 'This email is not authorized for the Auto Vos dashboard.' };
   }

@@ -154,7 +154,7 @@ function normalizeGoogleSpec(campaign, input, kit) {
 export async function publishCampaignToPlatform(
   db,
   env,
-  { campaignId, platform, input = {}, actorEmail, transactionId = '', dryRun = false, fetcher = fetch, now = nowIso() }
+  { campaignId, platform, input = {}, actorEmail, transactionId = '', dryRun = false, recordPreview = true, fetcher = fetch, now = nowIso() }
 ) {
   if (!['meta', 'google_ads'].includes(platform)) {
     return { ok: false, status: 400, error: 'Publishing platform must be meta or google_ads.' };
@@ -167,7 +167,7 @@ export async function publishCampaignToPlatform(
 
   if (dryRun) {
     const channelId = crypto.randomUUID();
-    await db
+    if (recordPreview) await db
       .prepare(
         `INSERT INTO campaign_publish_runs (id, campaign_id, channel_id, platform, action, status, request_summary_json, response_summary_json, actor_email, created_at)
          VALUES (?, ?, ?, ?, 'dry_run', 'dry_run', ?, ?, ?, ?)`
