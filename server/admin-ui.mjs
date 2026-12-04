@@ -1497,6 +1497,7 @@ const ADMIN_JS = `(() => {
   };
   const JOB_LABELS = {
     email_notification: 'Inquiry Email',
+    shopmonkey_lead: 'Shopmonkey Lead',
     ga4_mp: 'GA4 Measurement Protocol',
     meta_capi: 'Meta Conversions API',
     google_ads: 'Google Ads Conversions'

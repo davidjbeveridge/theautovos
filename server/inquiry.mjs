@@ -16,6 +16,7 @@ import {
   statDate
 } from './db.mjs';
 import { drainOutboundJobs } from './outbound.mjs';
+import { shopmonkeyLeadDestination } from './shopmonkey-leads.mjs';
 
 export const RECIPIENT = 'theautovos@gmail.com';
 export const SERVICE_IDS = ['tint', 'ppf', 'ceramic', 'windshield', 'general'];
@@ -283,6 +284,15 @@ export async function handleInquiry(
         .bind(crypto.randomUUID(), 'inquiry:' + id, id, JSON.stringify(lead), transactionId, now, now, now),
       markDirtyDateStatement(db, dateStr, 'inquiry_accepted', now)
     ];
+
+    const shopmonkeyDestination = shopmonkeyLeadDestination(env);
+    if (shopmonkeyDestination) {
+      batch.push(db.prepare(
+        `INSERT INTO outbound_jobs (
+           id, job_type, dedupe_key, entity_id, payload_json, idempotency_key, next_attempt_at, created_at, updated_at
+         ) VALUES (?, 'shopmonkey_lead', ?, ?, ?, ?, ?, ?, ?)`
+      ).bind(crypto.randomUUID(), 'inquiry:' + id, id, JSON.stringify(shopmonkeyDestination), transactionId, now, now, now));
+    }
 
     // Transition linked draft atomically so delayed autosaves can never restore it!
     if (normalizedFields.draft_id && cookies.av_draft_token) {
