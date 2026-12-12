@@ -6,7 +6,7 @@
 // - Multi-channel campaign control plane, retroactive backfill, and Tier 3 Meta/Google ad publishing
 
 import { ADMIN_CHARTS_JS } from './admin-charts.mjs';
-import { connectionsCss, connectionsPanel, wireConnections } from './admin-connections.mjs';
+import { connectionsCss, connectionsJs, connectionsPanel } from './admin-connections.mjs';
 
 function secHeaders(contentType) {
   return {
@@ -1581,7 +1581,7 @@ const ADMIN_JS = `(() => {
   }
 
   // ==================== NAVIGATION ====================
-  const loadConnections = (${wireConnections.toString()})({ api, showStatus });
+  const loadConnections = (${connectionsJs})({ api, showStatus });
 
   function activateTab(tabId) {
     state.activeTab = tabId;
