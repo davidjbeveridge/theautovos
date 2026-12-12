@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
+import { runInNewContext } from 'node:vm';
 import worker from '../server/worker.mjs';
 import { chatgptPermissionsPath } from '../server/admin-connections.mjs';
 import { dashboardActions, matchDashboardAction } from '../server/admin-routes.mjs';
@@ -43,6 +44,40 @@ function setup(t, fetcher = () => { throw new Error('Unexpected provider request
   };
   return { admin, db, env, issue, rpc, send, tool };
 }
+
+test('the served dashboard script registers controls and starts fetching data', async (t) => {
+  const { send } = setup(t);
+  assert.equal((await send('/admin/app.js')).status, 401);
+  const headers = { 'cf-access-jwt-assertion': caleb };
+  const page = await (await send('/admin/', { headers })).text();
+  const script = await send('/admin/app.js', { headers });
+  assert.equal(script.status, 200);
+
+  const controls = new Map();
+  const getElementById = (id) => {
+    assert.ok(page.includes('id="' + id + '"'), 'Missing dashboard element ' + id);
+    if (!controls.has(id)) controls.set(id, new EventTarget());
+    return controls.get(id);
+  };
+  const requests = [];
+  runInNewContext(await script.text(), {
+    document: {
+      getElementById,
+      querySelector: (selector) => getElementById(selector.slice(1)),
+      querySelectorAll: () => []
+    },
+    location: { origin },
+    fetch: async (path) => {
+      requests.push(path);
+      return Response.json({ error: 'Test fixture' }, { status: 503 });
+    }
+  }, { filename: 'admin/app.js' });
+  assert.ok(requests.includes('/api/admin/overview?days=30'));
+
+  requests.length = 0;
+  getElementById('refresh-btn').dispatchEvent(new Event('click'));
+  assert.ok(requests.includes('/api/admin/overview?days=30'));
+});
 
 test('the dashboard ChatGPT guide serves its screenshot only after Access sign-in', async (t) => {
   const { env, send } = setup(t);

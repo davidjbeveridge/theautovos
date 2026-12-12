@@ -134,7 +134,8 @@ export const connectionsCss = `
 }
 `;
 
-export function wireConnections({ api, showStatus }) {
+// Served to the browser as source, independent of Wrangler's Worker bundle.
+export const connectionsJs = String.raw`function wireConnections({ api, showStatus }) {
   const find = (id) => document.getElementById(id);
   const endpoints = '/api/admin/mcp-tokens';
   const endpoint = location.origin + '/mcp';
@@ -342,4 +343,4 @@ export function wireConnections({ api, showStatus }) {
       showStatus(error.message, 'error');
     }
   };
-}
+}`;
